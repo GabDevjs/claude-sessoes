@@ -114,6 +114,13 @@ def ensure():
 
 
 # ── leitura das sessões (mesma regra do mod sessoes-hub) ─────────────────────
+def is_claude(pid):
+    """O processo é um Claude Code: `claude`, ou o binário da versão (`2.1.334`) nas
+    sessões de fundo que o próprio Claude hospeda."""
+    comm = subprocess.run(['ps', '-o', 'comm=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return comm == 'claude' or re.fullmatch(r'\d+\.\d+\.\d+', comm) is not None
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -381,8 +388,7 @@ def bring(s, here):
         if other:
             return enter(other['tmux'], here)
         raise RuntimeError('%s segura uma janela: /exit lá' % (s['tty'] or 'ela'))
-    comm = subprocess.run(['ps', '-o', 'comm=', '-p', str(s['pid'])], capture_output=True, text=True).stdout.strip()
-    if comm != 'claude':
+    if not is_claude(s['pid']):
         raise RuntimeError('o processo já não existe')
     os.kill(s['pid'], 15)
     for _ in range(20):
@@ -606,6 +612,8 @@ class Sidebar:
             else:
                 icon, color, word = '●', C['success'], 'esperando'
             where = '' if s['isSelf'] else (s['tmux'][3:] if s['tmux'] else s['tty'])
+            if not s['isSelf'] and any(p['isHost'] for p in s['peers']):
+                where = 'segura sua tela'  # fechar derrubaria a janela: sem ×
             path = '/'.join(s['cwd'].replace(os.path.expanduser('~'), '~').split('/')[-2:])
             age = ago(s['updatedAt'])
             title = fit(s.get('title') or s['id'][:8], inner - len(age) - 5)
@@ -792,10 +800,15 @@ class Sidebar:
             tmux('kill-session', '-t', '=' + s['tmux'])
         else:
             # terminal comum: encerra o claude de lá; o terminal volta ao shell
-            comm = subprocess.run(['ps', '-o', 'comm=', '-p', str(s['pid'])], capture_output=True, text=True).stdout.strip()
-            if comm != 'claude':
+            if not is_claude(s['pid']):
                 return self.say('o processo já não existe')
             os.kill(s['pid'], 15)
+            for _ in range(12):
+                time.sleep(0.25)
+                if not alive(s['pid']):
+                    break
+            else:
+                return self.say('✗ não fechou: pid %d ignorou o pedido' % s['pid'])
         self.say('✓ fechada')
         self.refresh_data()
 

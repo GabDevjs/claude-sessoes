@@ -17,7 +17,7 @@ const PANE = {
 
 const opened = { n: 0, closed: 0 }
 const toasts: string[] = []
-type Opts = { busy?: boolean; inTmux?: boolean; exists?: string[]; scan?: unknown; realClock?: boolean; sidebar?: boolean; installOut?: string; scans?: unknown[] }
+type Opts = { busy?: boolean; inTmux?: boolean; exists?: string[]; scan?: unknown; realClock?: boolean; sidebar?: boolean; installOut?: string; scans?: unknown[]; comm?: string }
 
 function engine(on: any, calls: string[][], o: Opts = {}) {
   const list = FAKE.map(s => (s.id === 'a1' && o.busy ? { ...s, status: 'busy' } : s))
@@ -48,7 +48,7 @@ function engine(on: any, calls: string[][], o: Opts = {}) {
       value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
     })
     if (e.argv[0] === 'python3' && e.argv[2] === '/mod/bin/install.py') return out(o.installOut ?? '')
-    if (e.argv[0] === 'ps') return out('claude\n')
+    if (e.argv[0] === 'ps') return out(`${o.comm ?? 'claude'}\n`)
     if (e.argv[0] === 'pgrep') return out('', 1)
     if (e.argv[0] === 'tmux' && e.argv[1] === 'has-session')
       return out('', (o.exists ?? []).includes((e.argv[3] ?? '').slice(1)) ? 0 : 1)
@@ -392,5 +392,24 @@ test('outra sessão começa a pedir algo: toast e "?" no cartão', async ($, on)
   await ui.press({ key: 'key-r' })
   expect(toasts.some(t => t.includes('Revisão está pedindo permissão'))).toBe(true)
   expect(await ui.find({ type: 'Text', text: /pedindo permissão/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('× fecha a sessão de fundo que o Claude hospeda (processo com o nome da versão)', async ($, on) => {
+  const calls: string[][] = []
+  const ui = await mount($, on, calls, { comm: '2.1.334' })
+  await ui.press({ key: 'x-a1' })
+  await ui.press({ key: 'x-a1' })
+  expect(killed(calls)).toBe(true)
+  await ui.unmount()
+})
+
+test('× não encerra um processo que não é Claude (pid reaproveitado)', async ($, on) => {
+  const calls: string[][] = []
+  const ui = await mount($, on, calls, { comm: 'vim' })
+  await ui.press({ key: 'x-a1' })
+  await ui.press({ key: 'x-a1' })
+  expect(killed(calls)).toBe(false)
+  expect(await ui.find({ type: 'Text', text: /já não existe/ })).toBeTruthy()
   await ui.unmount()
 })

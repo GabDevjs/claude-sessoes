@@ -53,7 +53,7 @@ for _ in range(12):
 self_pid = 0
 for a in sorted(anc, reverse=True):
     try:
-        if open('/proc/%d/comm' % a).read().strip() == 'claude':
+        if re.fullmatch(r'claude|\d+\.\d+\.\d+', open('/proc/%d/comm' % a).read().strip()):
             self_pid = a; break
     except Exception:
         pass
@@ -414,6 +414,13 @@ function askWord(what: string) {
   return ASK_WORDS[what] ?? 'pedindo algo'
 }
 
+// `claude`, ou o binário da versão (`2.1.334`) nas sessões de fundo que o
+// próprio Claude Code hospeda
+function isClaude(comm: string) {
+  const c = comm.trim()
+  return c === 'claude' || /^\d+\.\d+\.\d+$/.test(c)
+}
+
 function home(p: string) {
   return p.replace(/^\/home\/[^/]+/, '~')
 }
@@ -551,7 +558,7 @@ export const register: Register = on => {
         throw new Error(`${s.tty || 'essa janela'} segura sua tela: feche lá com /exit`)
       }
       const comm = await $.process.run(['ps', '-o', 'comm=', '-p', String(s.pid)])
-      if (comm.stdout.trim() !== 'claude') throw new Error('o processo da sessão já não existe')
+      if (!isClaude(comm.stdout)) throw new Error('o processo da sessão já não existe')
       await say(`→ trazendo do ${s.tty || 'outro terminal'}…`)
       await $.process.run(['kill', '-TERM', String(s.pid)])
       for (let i = 0; i < 20; i++) {
@@ -598,8 +605,14 @@ export const register: Register = on => {
         } else {
           // terminal comum: encerra o claude de lá; o terminal volta ao shell
           const ps = await $.process.run(['ps', '-o', 'comm=', '-p', String(s.pid)])
-          if (ps.stdout.trim() !== 'claude') throw new Error('o processo já não existe')
+          if (!isClaude(ps.stdout)) throw new Error('o processo já não existe')
           await $.process.run(['kill', '-TERM', String(s.pid)])
+          let gone = false
+          for (let i = 0; i < 12 && !gone; i++) {
+            await $.clock.sleep(250)
+            gone = (await $.process.run(['kill', '-0', String(s.pid)])).exitCode !== 0
+          }
+          if (!gone) throw new Error(`não fechou: pid ${s.pid} ignorou o pedido`)
         }
         await say(`✓ ${fit(oneLine(s.title || s.id.slice(0, 8)), 40)} encerrada`)
       })()
@@ -622,7 +635,8 @@ export const register: Register = on => {
         : s.status === 'idle'
           ? { icon: '●', color: s.isSelf ? 'claude' : 'success', word: s.isSelf ? 'aqui' : 'esperando' }
           : { icon: '○', color: 'inactive', word: '' }
-    const where = (s: Sess) => (s.isSelf ? '' : s.tmux ? s.tmux.replace(/^cc-/, '') : s.tty)
+    const where = (s: Sess) =>
+      s.isSelf ? '' : s.peers.some(p => p.isHost) ? 'segura sua tela' : s.tmux ? s.tmux.replace(/^cc-/, '') : s.tty
 
     // brilho correndo pela palavra, como o "pensando" do Claude
     const Shimmer = (word: string, rest: string) => {
