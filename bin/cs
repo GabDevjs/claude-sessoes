@@ -18,7 +18,7 @@ case "$1" in
       echo "máquinas online no Tailscale (use: cs @<host do ssh>):"
       tailscale status | awk '$0 !~ /offline/ && NF > 1 { print "  " $2 "  " $1 "  " $4 }'
     else
-      echo "uso: cs @<host do ssh>   (ex.: cs @usuario@100.64.0.1)"
+      echo "uso: cs @<host do ssh>   (ex.: cs @usuario@100.x.y.z)"
     fi
     exit 0 ;;
   @*)

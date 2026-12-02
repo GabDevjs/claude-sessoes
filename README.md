@@ -129,7 +129,7 @@ configuráveis (`onCiFail`, `onReview`, com `{card}`, `{pr}`, `{repo}`, `{checks
 
 ```
 cs @pc            # um Host do ~/.ssh/config
-cs @eu@100.64.0.1 # ou usuário@endereço
+cs @eu@100.x.y.z # ou usuário@endereço
 cs @              # lista as máquinas online do Tailscale
 ```
 
