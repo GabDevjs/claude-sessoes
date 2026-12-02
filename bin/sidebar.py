@@ -728,7 +728,7 @@ class Sidebar:
         return '●', C['success'], 'esperando', C['line']
 
     def rule(self, y, w, label=''):
-        """Título de seção com régua: '── recentes · sge ─────'."""
+        """Título de seção com régua: '── recentes · app ─────'."""
         self.put(y, 2, '──', C['line'])
         if label:
             self.put(y, 5, label, C['subtle'])
