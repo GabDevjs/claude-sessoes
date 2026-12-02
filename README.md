@@ -81,6 +81,33 @@ alias claude=cs
 Subcomandos (`claude plugin …`, `claude mcp …`), `-p`, `--version` e saída
 sem terminal passam direto para o `claude`.
 
+### Sessão por card
+
+```
+cs PROJ-1234
+```
+
+Entra na sessão do card se ela já existe. Senão, abre no worktree do card ou,
+sem worktree, abre rodando o seu comando de início. O cartão mostra o card e
+uma linha com os PRs e o CI de cada repositório da pasta (`⎇ 2 abertos · ✓2 ·
+aprovado`), lidos do GitHub pelo `gh` em segundo plano. `p`, ou um clique nessa
+linha, abre a tabela com repositório, PR, estado, CI, revisão e link.
+
+O padrão do card e as pastas ficam em `~/.config/cs/config.json`:
+
+```json
+{
+  "cards": {
+    "pattern": "PROJ-[0-9]+",
+    "worktrees": ["~/codigo/.worktrees/{card}"],
+    "start": "/comecar-card {card}"
+  }
+}
+```
+
+Sem configuração, o card é reconhecido pelo padrão `ABC-123` no caminho da
+pasta, e sem worktree a sessão abre na pasta atual.
+
 ### Outra máquina
 
 ```

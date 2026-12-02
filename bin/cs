@@ -6,6 +6,8 @@
 #   cs @máquina   entra nas sessões de outra máquina (ssh), na última que você usou lá;
 #                 a máquina é o que o ssh aceita: um Host do ~/.ssh/config ou usuario@ip
 #   cs @          lista as máquinas do Tailscale que estão online
+#   cs PROJ-1234  a sessão do card: entra na que existe, abre no worktree dele ou roda o
+#                 comando de início (padrão e pastas em ~/.config/cs/config.json)
 #   cs --ultima   (uso interno do cs @) entra na sessão usada por último, ou abre uma
 # Serve de `alias claude=cs`: subcomandos, -p e saída sem terminal vão direto ao claude.
 SB="$HOME/.local/share/cs/sidebar.py"

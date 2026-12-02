@@ -14,6 +14,14 @@ Uso:
                              alt+→ / alt+←: sessão de baixo / de cima da lista;
                              alt+↓: a próxima que terminou e você ainda não viu
   sidebar.py last            nome da sessão cc-* usada por último (cs @máquina)
+  sidebar.py new DIR CARD    (cs PROJ-1234) a sessão do card: entra na que existe,
+                             abre no worktree dele ou roda o comando de início
+  sidebar.py card-info CARD  tabela de PRs e CI do card (janela por cima)
+
+Configuração opcional em ~/.config/cs/config.json:
+  {"cards": {"pattern": "[A-Z][A-Z0-9]+-[0-9]+",
+             "worktrees": ["~/codigo/.worktrees/{card}"],
+             "start": "/iniciar {card}"}}
 """
 import curses
 import datetime
@@ -24,6 +32,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 H = os.path.expanduser('~/.claude')
@@ -126,6 +135,266 @@ def ensure():
                 add_sidebar(name, pid, path)
                 break
     look()
+
+
+# ── cards (sessão por card) ──────────────────────────────────────────────────
+CONFIG = os.path.expanduser('~/.config/cs/config.json')
+CARD_DEFAULT = {'pattern': '[A-Z][A-Z0-9]+-[0-9]+', 'worktrees': [], 'start': ''}
+
+
+def card_cfg():
+    try:
+        with open(CONFIG) as f:
+            return dict(CARD_DEFAULT, **(json.load(f).get('cards') or {}))
+    except Exception:
+        return dict(CARD_DEFAULT)
+
+
+def is_card(arg):
+    return bool(arg) and re.fullmatch(card_cfg()['pattern'], arg) is not None
+
+
+def card_in_path(path):
+    """O card pela pasta: ~/x/.worktrees/PROJ-1234/be → ('PROJ-1234', ~/x/.worktrees/PROJ-1234)."""
+    pat = card_cfg()['pattern']
+    parts = path.split('/')
+    for k in range(len(parts) - 1, 0, -1):
+        m = re.search(r'(?<![A-Za-z0-9])(%s)(?![0-9])' % pat, parts[k])
+        if m:
+            return m.group(1), '/'.join(parts[:k + 1])
+    return '', ''
+
+
+def card_root(card, cwd=''):
+    """A pasta do card: o worktree da configuração, ou a pasta do caminho com o card."""
+    for tpl in card_cfg()['worktrees']:
+        p = os.path.expanduser(tpl.replace('{card}', card))
+        if os.path.isdir(p):
+            return p
+    c, root = card_in_path(cwd)
+    return root if c == card else ''
+
+
+def git_repos(root):
+    if os.path.exists(os.path.join(root, '.git')):
+        return [root]
+    try:
+        return sorted(os.path.join(root, d) for d in os.listdir(root)
+                      if os.path.exists(os.path.join(root, d, '.git')))
+    except OSError:
+        return []
+
+
+def ci_of(rollup):
+    states = [str(c.get('conclusion') or c.get('state') or 'PENDING').upper() for c in rollup or []]
+    if not states:
+        return 'none'
+    if any(x in ('FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE') for x in states):
+        return 'fail'
+    if any(x in ('PENDING', 'IN_PROGRESS', 'QUEUED', 'EXPECTED', 'WAITING', 'REQUESTED') for x in states):
+        return 'run'
+    return 'ok'
+
+
+def pr_of(repo):
+    """O PR da branch do worktree (gh), ou None."""
+    try:
+        branch = subprocess.run(['git', '-C', repo, 'branch', '--show-current'], capture_output=True,
+                                text=True, timeout=5).stdout.strip()
+        if not branch:
+            return None
+        r = subprocess.run(['gh', 'pr', 'view', branch, '--json',
+                            'number,state,isDraft,reviewDecision,url,statusCheckRollup'],
+                           cwd=repo, capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return dict(repo=os.path.basename(repo), branch=branch, number=0)
+        d = json.loads(r.stdout)
+        return dict(repo=os.path.basename(repo), branch=branch, number=d.get('number') or 0,
+                    state=d.get('state') or '', draft=bool(d.get('isDraft')), review=d.get('reviewDecision') or '',
+                    url=d.get('url') or '', ci=ci_of(d.get('statusCheckRollup')))
+    except Exception:
+        return None
+
+
+def card_prs(root):
+    """Os PRs de todos os repositórios do card, lidos em paralelo (um épico tem 10)."""
+    from concurrent.futures import ThreadPoolExecutor
+    repos = git_repos(root)
+    if not repos:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(repos))) as pool:
+        return [x for x in pool.map(pr_of, repos) if x]
+
+
+class CardInfo:
+    """PRs e CI de cada card, lidos numa thread (o gh leva ~1 s por repo) e guardados
+    por 90 s: a barra nunca espera o gh."""
+    TTL = 90
+
+    def __init__(self):
+        self.data, self.want, self.lock = {}, set(), threading.Lock()
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def get(self, root):
+        with self.lock:
+            hit = self.data.get(root)
+            if not hit or time.time() - hit[0] > self.TTL:
+                self.want.add(root)
+            return hit[1] if hit else None
+
+    def work(self):
+        while True:
+            with self.lock:
+                root = self.want.pop() if self.want else None
+            if not root:
+                time.sleep(1)
+                continue
+            v = card_prs(root)
+            with self.lock:
+                self.data[root] = (time.time(), v)
+
+
+def pr_summary(prs):
+    """Segmentos (texto, cor) da linha de PRs de um cartão."""
+    if prs is None:
+        return [('⎇ lendo PRs…', 'line')]
+    opened = [p for p in prs if p.get('number')]
+    if not opened:
+        return [('⎇ sem PR', 'subtle')] if prs else []
+    merged = [p for p in opened if p.get('state') == 'MERGED']
+    live = [p for p in opened if p.get('state') == 'OPEN']
+    out = [('⎇ ', 'subtle')]
+    if len(opened) == 1:
+        p = opened[0]
+        out.append(('#%d' % p['number'], 'text'))
+        st = 'merged' if merged else 'rascunho' if p.get('draft') else 'aberto' if live else 'fechado'
+        if not (st == 'aberto' and p.get('ci') not in (None, 'none')):  # com CI, o aberto é óbvio
+            out.append((' · ' + st, 'success' if merged else 'inactive'))
+    else:
+        if live:
+            out.append(('%d abertos' % len(live) if len(live) > 1 else '1 aberto', 'text'))
+        elif merged:
+            out.append(('%d merged' % len(merged), 'success'))
+    if live:
+        ci = [p.get('ci') for p in live]
+        bits = []
+        if ci.count('fail'):
+            bits.append(('✗%d' % ci.count('fail') if len(live) > 1 else 'CI ✗', 'error'))
+        if ci.count('run'):
+            bits.append(('◌%d' % ci.count('run') if len(live) > 1 else 'CI ◌', 'warning'))
+        if ci.count('ok'):
+            bits.append(('✓%d' % ci.count('ok') if len(live) > 1 else 'CI ✓', 'success'))
+        if bits:
+            out.append((' · ', 'subtle'))
+            for k, b in enumerate(bits):
+                out.append(((' ' if k else '') + b[0], b[1]))
+        rv = [p.get('review') for p in live]
+        if 'CHANGES_REQUESTED' in rv:
+            out.append((' · mudanças', 'error'))
+        elif rv and all(r == 'APPROVED' for r in rv):
+            out.append((' · aprovado', 'success'))
+    if len(opened) > 1 and live and merged:  # o que já entrou importa menos: vai por último
+        out.append((' · %d merged' % len(merged), 'success'))
+    return out
+
+
+def card_session(card, args, here_cwd):
+    """cs PROJ-1234: a sessão do card. Entra na que existe; senão abre no worktree
+    do card; sem worktree, abre rodando o comando de início da configuração."""
+    name = 'cc-' + card
+    if tmux('has-session', '-t', '=' + name).returncode == 0:
+        return name
+    # uma sessão do tmux já aberta na pasta do card serve
+    root = card_root(card, here_cwd)
+    for pid, d in registry():
+        t = (d.get('tmux') or '').split(':')[0]
+        if t and root and (d.get('cwd') == root or (d.get('cwd') or '').startswith(root + '/')):
+            return t
+    cfg = card_cfg()
+    if root:
+        name = new_session(root, args, name)
+    elif cfg['start'] and not args:
+        name = new_session(here_cwd, [cfg['start'].replace('{card}', card)], name)
+    else:
+        name = new_session(here_cwd, args, name)
+    tmux('set-option', '-t', '=' + name + ':', '@cs-card', card)
+    return name
+
+
+class CardTable:
+    """Janela com os PRs do card: repositório, PR, CI, revisão e link."""
+
+    def __init__(self, scr, card, root):
+        self.scr, self.card, self.root, self.prs = scr, card, root, None
+
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        put = lambda y, x, t, a=0: (0 <= y < h and 0 <= x < w) and scr.addnstr(y, x, t, max(0, w - x - (1 if y == h - 1 else 0)), a)
+        put(0, 1, '⎇', C['claude'] | curses.A_BOLD)
+        put(0, 3, self.card, curses.A_BOLD)
+        put(0, 4 + len(self.card), self.root.replace(os.path.expanduser('~'), '~'), C['subtle'])
+        put(1, 1, '─' * (w - 2), C['line'])
+        if self.prs is None:
+            put(3, 3, 'lendo os PRs no GitHub…', C['inactive'])
+        elif not self.prs:
+            put(3, 3, 'nenhum repositório git nesta pasta', C['inactive'])
+        else:
+            cols = [('repo', 18), ('PR', 7), ('estado', 10), ('CI', 6), ('revisão', 18)]
+            x = 3
+            for name, width in cols:
+                put(2, x, name, C['subtle'])
+                x += width
+            y = 3
+            ci_txt = {'ok': ('✓', 'success'), 'fail': ('✗', 'error'), 'run': ('◌', 'warning'), 'none': ('–', 'subtle')}
+            rv_txt = {'APPROVED': ('aprovado', 'success'), 'CHANGES_REQUESTED': ('mudanças pedidas', 'error'),
+                      'REVIEW_REQUIRED': ('esperando', 'warning')}
+            for p in self.prs:
+                put(y, 3, fit(p['repo'], 17), 0)
+                if not p.get('number'):
+                    put(y, 21, 'sem PR · ' + fit(p.get('branch', ''), w - 32), C['subtle'])
+                    y += 1
+                    continue
+                st = 'rascunho' if p.get('draft') else {'OPEN': 'aberto', 'MERGED': 'merged', 'CLOSED': 'fechado'}.get(p.get('state'), p.get('state', ''))
+                put(y, 21, '#%d' % p['number'], C['claude'])
+                put(y, 28, st, C['success'] if st == 'merged' else C['inactive'])
+                t, c = ci_txt.get(p.get('ci', 'none'))
+                put(y, 38, t, C[c] | curses.A_BOLD)
+                t, c = rv_txt.get(p.get('review'), ('', 'subtle'))
+                put(y, 44, t, C[c])
+                y += 1
+                put(y, 5, fit(p.get('url', ''), w - 6), C['line'])
+                y += 1
+        put(h - 1, 2, 'r', C['claude'] | curses.A_BOLD)
+        put(h - 1, 4, 'atualizar', C['subtle'])
+        put(h - 1, 16, 'esc', C['claude'] | curses.A_BOLD)
+        put(h - 1, 20, 'fechar', C['subtle'])
+        scr.noutrefresh()
+        curses.doupdate()
+
+    def run(self):
+        curses.curs_set(0)
+        self.scr.keypad(True)
+        colors()
+        self.draw()
+        self.prs = card_prs(self.root)
+        while True:
+            self.draw()
+            k = self.scr.getch()
+            if k in (27, ord('q'), 10, 13):
+                return
+            if k == ord('r'):
+                self.prs = None
+                self.draw()
+                self.prs = card_prs(self.root)
+
+
+def card_popup(client, card, root):
+    subprocess.Popen(['tmux', 'display-popup', '-c', client, '-E', '-w', '78%', '-h', '60%', '-b', 'rounded',
+                      '-S', 'fg=colour173', '-s', 'bg=default', '-T', ' ⎇ %s ' % card,
+                      "python3 -I '%s' card-info '%s' '%s'" % (SELF, card, root)],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 # ── leitura das sessões (mesma regra do mod sessoes-hub) ─────────────────────
@@ -379,11 +648,12 @@ def scan(ctx='', recents=True):
                 break
             hosts.add(q)
             q = parent(q)
-    seen_at = {}
-    for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_attached}\t#{@cs-seen}').stdout.splitlines():
-        k, a, v = (line.split('\t') + ['', ''])[:3]
+    seen_at, card_opt = {}, {}
+    for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_attached}\t#{@cs-seen}\t#{@cs-card}').stdout.splitlines():
+        k, a, v, c = (line.split('\t') + ['', '', ''])[:4]
         att[k] = a != '0'
         seen_at[k] = int(v) if v.isdigit() else 0
+        card_opt[k] = c
 
     by, peers = {}, {}
     for pid, d in registry():
@@ -412,6 +682,8 @@ def scan(ctx='', recents=True):
         s['peers'] = peers.get(s['id'], [])
         s['seen'] = any(p['attached'] for p in s['peers'])
         s['asking'], s['askAt'] = asking(s['id'])
+        c = card_opt.get(s['tmux'], '')
+        s['card'], s['cardRoot'] = (c, card_root(c, s['cwd'])) if c else card_in_path(s['cwd'])
         # terminou depois da última vez que alguém olhou a sessão do tmux dela
         s['unread'] = (s['status'] == 'idle' and bool(s['tmux']) and not s['seen']
                        and s['since'] > seen_at.get(s['tmux'], 0))
@@ -625,6 +897,7 @@ class Sidebar:
         self.done = {}  # id -> quando terminou (ms) das que ninguém viu ainda
         self.asked = {}  # id -> o que pedia no ciclo anterior
         self.xhits = []  # (linha, coluna inicial, coluna final, ação) dos ×
+        self.cards = CardInfo()  # PRs e CI dos cards, lidos em segundo plano
 
     def context(self):
         # a sessão desta janela no registro diz a pasta; antes de ela aparecer,
@@ -803,12 +1076,20 @@ class Sidebar:
             icon, color, word, bar = self.state(s, spin, blink)
             ask = bool(s.get('asking')) and not s['isSelf']
             where = '' if s['isSelf'] else (s['tmux'][3:] if s['tmux'] else s['tty'])
+            path = '/'.join(s['cwd'].replace(os.path.expanduser('~'), '~').split('/')[-2:])
+            if s.get('card'):
+                where = s['card']  # o nome do card diz mais que o da sessão
+                if s.get('cardRoot') and s['cwd'].startswith(s['cardRoot']):
+                    path = s['cwd'][len(s['cardRoot']):].strip('/')  # só o repo, sem repetir o card
             if not s['isSelf'] and any(p['isHost'] for p in s['peers']):
                 where = 'segura sua tela'
-            path = '/'.join(s['cwd'].replace(os.path.expanduser('~'), '~').split('/')[-2:])
             age = ago(s['updatedAt'])
             quiet = s['status'] == 'busy' and s.get('activeAt') and now * 1000 - s['activeAt'] >= QUIET_MS
-            rows = []  # (texto, atributo) das linhas de baixo
+            rows = []  # (texto, atributo) das linhas de baixo; ('⎇', segmentos) é a de PRs
+            if s.get('cardRoot'):
+                segs = pr_summary(self.cards.get(s['cardRoot']))
+                if segs:
+                    rows.append(('⎇', segs))
             if s['status'] == 'busy' and s.get('doing') and not ask:
                 rows.append((s['doing'], C['inactive']))
             elif s.get('prompt'):
@@ -855,6 +1136,14 @@ class Sidebar:
                 self.put(y + 1, x, ' · ', C['line'])
                 self.put(y + 1, x + 3, fit(tail, inner - (x - 5) - 4), C['subtle'])
             for k, (text, attr) in enumerate(rows):
+                if text == '⎇':  # PRs do card: segmentos coloridos; clique abre a tabela
+                    x = 5
+                    for t, c in attr:
+                        t = t[:max(0, w - 3 - x)]
+                        self.put(y + 2 + k, x, t, 0 if c == 'text' else C[c])
+                        x += len(t)
+                    self.acts.append((y + 2 + k, y + 3 + k, lambda s=s: self.card_table(s)))
+                    continue
                 self.put(y + 2 + k, 5, fit(text, inner - 2), attr)
             y += lines
             if boxed:
@@ -915,9 +1204,10 @@ class Sidebar:
 
         # ── rodapé
         if self.msg and now - self.msg_at < 5:
-            self.put(h - 3, 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
+            self.put(h - (4 if self.help else 3), 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
         if self.help:
-            self.put(h - 2, 2, fit('↵ abrir  n nova  x/× fechar  j/k', inner), C['subtle'])
+            self.put(h - 3, 2, fit('↵ abrir  n nova  x/× fechar  j/k', inner), C['subtle'])
+            self.put(h - 2, 2, fit('p PRs do card  r atualizar', inner), C['subtle'])
             self.put(h - 1, 2, fit('alt ←→ trocar  ↓ responder  ↑ volta', inner), C['subtle'])
         else:
             self.put(h - 1, 2, '?', C['claude'])
@@ -985,6 +1275,15 @@ class Sidebar:
         except Exception as e:  # noqa
             self.say('✗ ' + str(e)[:80])
         self.refresh_data()
+
+    def card_table(self, s=None):
+        if s is None:
+            s = self.items[self.cur] if 0 <= self.cur < len(self.items) else None
+        if not s or not s.get('cardRoot'):
+            return self.say('esta sessão não é de um card')
+        client = tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split()
+        if client:
+            card_popup(client[0], s['card'], s['cardRoot'])
 
     def closable(self, s):
         return (s['status'] != 'closed' and not s.get('isSelf')
@@ -1087,6 +1386,8 @@ class Sidebar:
                 self.toggle_picker()
             elif k == ord('x'):
                 self.close()
+            elif k == ord('p'):
+                self.card_table()
             elif k == ord('r'):
                 self.refresh_data()
             elif k == ord('?'):
@@ -1204,7 +1505,13 @@ def main():
     os.environ.setdefault('ESCDELAY', '25')
     if len(sys.argv) > 1 and sys.argv[1] == 'new':
         cwd = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
-        print(new_session(cwd, sys.argv[3:]))
+        if len(sys.argv) > 3 and is_card(sys.argv[3]):
+            print(card_session(sys.argv[3], sys.argv[4:], cwd))
+        else:
+            print(new_session(cwd, sys.argv[3:]))
+        return
+    if len(sys.argv) > 3 and sys.argv[1] == 'card-info':
+        curses.wrapper(lambda scr: CardTable(scr, sys.argv[2], sys.argv[3]).run())
         return
     if len(sys.argv) > 4 and sys.argv[1] == 'go':
         try:
