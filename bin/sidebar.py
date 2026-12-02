@@ -10,8 +10,10 @@ Uso:
   sidebar.py                 desenha a barra (roda dentro do pane da esquerda)
   sidebar.py new DIR [args]  cria uma sessão com o layout e imprime o nome
   sidebar.py ensure          põe a barra nas sessões cc-* que ainda não têm
-  sidebar.py go next|prev SESSÃO CLIENTE
-                             vai para a sessão de baixo/de cima da lista (alt+→/alt+←)
+  sidebar.py go next|prev|wait SESSÃO CLIENTE
+                             alt+→ / alt+←: sessão de baixo / de cima da lista;
+                             alt+↓: a próxima que terminou e você ainda não viu
+  sidebar.py last            nome da sessão cc-* usada por último (cs @máquina)
 """
 import curses
 import glob
@@ -46,9 +48,17 @@ def look():
         tmux('set-option', '-g', k, v)
     # alt+← / alt+→ trocam de sessão na ordem da barra; fora das sessões cc-* a
     # tecla chega ao programa como sempre
-    for key, way in (('M-Left', 'prev'), ('M-Right', 'next')):
+    for key, way in (('M-Left', 'prev'), ('M-Right', 'next'), ('M-Down', 'wait')):
         cmd = "run-shell -b \"python3 -I '%s' go %s '#{session_name}' '#{client_name}'\"" % (SELF, way)
         tmux('bind-key', '-n', key, 'if-shell', '-F', '#{m:cc-*,#{session_name}}', cmd, 'send-keys ' + key)
+    # alt+↑ volta para a sessão de onde você veio
+    tmux('bind-key', '-n', 'M-Up', 'if-shell', '-F', '#{m:cc-*,#{session_name}}', 'switch-client -l', 'send-keys M-Up')
+
+
+def mark_seen(name):
+    """Guarda na sessão do tmux quando alguém a viu por último (ms): o que terminou
+    depois disso é "não visto"."""
+    tmux('set-option', '-t', '=' + name + ':', '@cs-seen', str(int(time.time() * 1000)))
 
 
 def add_sidebar(name, claude_pane, cwd):
@@ -72,6 +82,18 @@ def new_session(cwd, args, name=None):
     look()
     add_sidebar(name, r.stdout.strip(), cwd)
     return name
+
+
+def last():
+    """A sessão cc-* com a barra usada por último, ou nada."""
+    best = ('', -1)
+    for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_last_attached}\t#{@cs-sidebar}').stdout.splitlines():
+        name, at, side = (line.split('\t') + ['', ''])[:3]
+        if name.startswith('cc-') and side:
+            t = int(at) if at.isdigit() else 0
+            if t > best[1]:
+                best = (name, t)
+    return best[0]
 
 
 def ensure():
@@ -186,9 +208,11 @@ def scan(ctx='', recents=True):
                 break
             hosts.add(q)
             q = parent(q)
-    for line in tmux('list-sessions', '-F', '#{session_name} #{session_attached}').stdout.splitlines():
-        k, _, v = line.rpartition(' ')
-        att[k] = v != '0'
+    seen_at = {}
+    for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_attached}\t#{@cs-seen}').stdout.splitlines():
+        k, a, v = (line.split('\t') + ['', ''])[:3]
+        att[k] = a != '0'
+        seen_at[k] = int(v) if v.isdigit() else 0
 
     by, peers = {}, {}
     for f in glob.glob(os.path.join(H, 'sessions', '*.json')):
@@ -206,6 +230,7 @@ def scan(ctx='', recents=True):
             tty = ''
         s = dict(id=sid, pid=pid, cwd=cwd, status='busy' if d.get('status') == 'busy' else 'idle',
                  updatedAt=d.get('updatedAt') or d.get('startedAt') or 0, startedAt=d.get('startedAt') or 0,
+                 since=d.get('statusUpdatedAt') or d.get('updatedAt') or 0,
                  tmux=(d.get('tmux') or '').split(':')[0], tty=tty, copies=1)
         peers.setdefault(sid, []).append(dict(pid=pid, tmux=s['tmux'], tty=tty, isHost=pid in hosts,
                                               attached=bool(s['tmux']) and att.get(s['tmux'], True)))
@@ -221,6 +246,9 @@ def scan(ctx='', recents=True):
         s['title'], s['prompt'] = meta(jsonl_for(s['cwd'], s['id']))
         s['peers'] = peers.get(s['id'], [])
         s['seen'] = any(p['attached'] for p in s['peers'])
+        # terminou depois da última vez que alguém olhou a sessão do tmux dela
+        s['unread'] = (s['status'] == 'idle' and bool(s['tmux']) and not s['seen']
+                       and s['since'] > seen_at.get(s['tmux'], 0))
     if not recents:
         return out
     n = 0
@@ -278,17 +306,33 @@ def enter(name, here, client=None):
 
 
 def go(way, here, client):
-    """alt+→ / alt+←: a sessão de baixo / de cima na lista da barra, só as do tmux."""
+    """alt+→ / alt+←: a sessão de baixo / de cima na lista da barra, só as do tmux.
+    alt+↓: a que terminou há mais tempo sem ninguém ver (fila de "esperando você")."""
     items = scan(recents=False)
     ctx = self_ctx(items, here)
     live = [s for s in arrange(items, here, ctx) if s['status'] != 'closed' and s['tmux']]
     names = [s['tmux'] for s in live]
+    if way == 'wait':
+        queue = sorted((s for s in live if s['unread'] and s['tmux'] != here), key=lambda s: s['since'])
+        if not queue:
+            tmux('display-message', '-c', client, ' ✓ nenhuma sessão esperando você')
+            return
+        t = queue[0]
+        mark_seen(here)
+        enter(t['tmux'], here, client)
+        mark_seen(t['tmux'])
+        rest = len(queue) - 1
+        title = fit(t.get('title') or t.get('prompt') or t['id'][:8], 50)
+        tmux('display-message', '-c', client, ' ✓ %s%s' % (title, '  · mais %d esperando (alt+↓)' % rest if rest else ''))
+        return
     if here not in names or len(live) < 2:
         tmux('display-message', '-c', client, ' ✻ nenhuma outra sessão no tmux')
         return
     i = names.index(here)
     t = live[(i + (1 if way == 'next' else -1)) % len(live)]
+    mark_seen(here)
     enter(t['tmux'], here, client)
+    mark_seen(t['tmux'])
     k = live.index(t) + 1
     title = fit(t.get('title') or t.get('prompt') or t['id'][:8], 50)
     icon = '✻' if t['status'] == 'busy' else '●'
@@ -380,7 +424,7 @@ class Sidebar:
         self.last_scan = 0.0
         self.ctx = ''  # pasta em que o Claude desta sessão abriu
         self.prev = {}  # status de cada sessão no ciclo anterior
-        self.done = {}  # id -> quando terminou de trabalhar sem ninguém olhando
+        self.done = {}  # id -> quando terminou (ms) das que ninguém viu ainda
 
     def context(self):
         # a sessão desta janela no registro diz a pasta; antes de ela aparecer,
@@ -393,7 +437,7 @@ class Sidebar:
         por tela."""
         title = fit(s.get('title') or s.get('prompt') or s['id'][:8], 46)
         for c in tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split():
-            tmux('display-message', '-c', c, '-d', '4000', ' ✓ %s terminou  · alt+→ / clique para ir' % title)
+            tmux('display-message', '-c', c, '-d', '4000', ' ✓ %s terminou  · alt+↓ vai' % title)
 
     def say(self, m):
         self.msg, self.msg_at = m, time.time()
@@ -419,7 +463,7 @@ class Sidebar:
         t = self.done.get(sid)
         if t is None:
             return None
-        if time.time() - t < 6:
+        if time.time() - t / 1000 < 6:
             return 'pulse' if int(time.time() * 3) % 2 else 'on'
         return 'on'
 
@@ -438,15 +482,16 @@ class Sidebar:
                 moved = True
         arrange(got, self.here, self.ctx)
         # terminou de trabalhar e ninguém está olhando: marca e avisa uma vez
-        now = time.time()
         for s in got:
             was = self.prev.get(s['id'])
             if was == 'busy' and s['status'] == 'idle' and not s['isSelf'] and not s.get('seen'):
-                self.done[s['id']] = now
                 self.notify(s)
-            if s['id'] in self.done and (s.get('seen') or s['isSelf'] or s['status'] != 'idle'):
-                del self.done[s['id']]  # alguém foi ver (ou voltou a trabalhar)
+        # "não visto" vem do tmux (@cs-seen): igual em todas as barras e no alt+↓
+        self.done = {s['id']: s['since'] for s in got if s.get('unread') and not s['isSelf']}
         self.prev = {s['id']: s['status'] for s in got}
+        # alguém está vendo esta sessão: marca como vista
+        if tmux('display-message', '-p', '-t', '=' + self.here + ':', '#{session_attached}').stdout.strip() not in ('', '0'):
+            mark_seen(self.here)
         keep = self.items[self.cur]['id'] if 0 <= self.cur < len(self.items) else None
         self.items = got
         ids = [s['id'] for s in got]
@@ -606,7 +651,7 @@ class Sidebar:
             self.put(h - 3, 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
         if self.help:
             self.put(h - 2, 2, fit('↵ abrir  n nova  x fechar  j/k', inner), C['subtle'])
-            self.put(h - 1, 2, fit('alt+←/→ trocar  r  ? esconder', inner), C['subtle'])
+            self.put(h - 1, 2, fit('alt ←→ trocar ↓ esperando ↑ volta', inner), C['subtle'])
         else:
             self.put(h - 1, 2, '? atalhos', C['subtle'])
         scr.noutrefresh()
@@ -618,7 +663,6 @@ class Sidebar:
             return
         s = self.items[i]
         self.cur = i
-        self.done.pop(s['id'], None)
         if s.get('isSelf'):
             claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
             if claude:
@@ -765,6 +809,9 @@ def main():
             go(sys.argv[2], sys.argv[3], sys.argv[4])
         except Exception as e:  # noqa
             tmux('display-message', '-c', sys.argv[4], ' ✗ ' + str(e)[:60])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == 'last':
+        print(last())
         return
     if len(sys.argv) > 1 and sys.argv[1] == 'ensure':
         ensure()

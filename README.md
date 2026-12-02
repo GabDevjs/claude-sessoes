@@ -20,6 +20,11 @@ nem deixar outra cópia aberta.
   não pular quando uma começa ou termina de trabalhar.
 - Quando uma sessão que ninguém está vendo termina de trabalhar, aparece um
   aviso embaixo da tela e um `✓` piscando na barra até você passar por ela.
+- `alt+↓` vai para a sessão que terminou há mais tempo e você ainda não viu;
+  apertando de novo, para a seguinte. `alt+↑` volta para onde você estava.
+- `cs @máquina` entra nas sessões de outra máquina pelo ssh (Tailscale, por
+  exemplo), direto na última que você usou lá. As sessões continuam rodando lá
+  quando você fecha.
 - Fora do tmux, o mod mostra o mesmo painel ao lado do chat.
 
 ## Instalação
@@ -60,12 +65,26 @@ alias claude=cs
 Subcomandos (`claude plugin …`, `claude mcp …`), `-p`, `--version` e saída
 sem terminal passam direto para o `claude`.
 
+### Outra máquina
+
+```
+cs @pc            # um Host do ~/.ssh/config
+cs @eu@100.64.0.1 # ou usuário@endereço
+cs @              # lista as máquinas online do Tailscale
+```
+
+A outra máquina precisa ter o mod instalado. Sem nenhuma sessão lá, abre uma
+nova na pasta pessoal. Dentro do tmux, a máquina abre numa sessão `@nome` daqui
+e as teclas `alt+setas` passam para o tmux de lá.
+
 | Na barra | |
 | --- | --- |
 | clique ou Enter | abre a sessão |
 | `n` ou `+ nova sessão` | nova sessão numa pasta |
 | `x` duas vezes | fecha uma sessão do tmux |
 | `alt+←` / `alt+→` | sessão de cima / de baixo (de qualquer pane) |
+| `alt+↓` | próxima sessão esperando você |
+| `alt+↑` | volta para a sessão anterior |
 | `j` / `k` | move a seleção |
 | `Esc` | volta o foco ao Claude |
 | `?` | mostra os atalhos |

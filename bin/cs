@@ -3,10 +3,50 @@
 # (~/.local/share/cs/sidebar.py) e o Claude à direita. Trocar de sessão pela
 # barra troca a tela inteira, sem cobrir janela.
 # Uso igual ao do claude: cs, cs --continue, cs --resume <id>…
+#   cs @máquina   entra nas sessões de outra máquina (ssh), na última que você usou lá;
+#                 a máquina é o que o ssh aceita: um Host do ~/.ssh/config ou usuario@ip
+#   cs @          lista as máquinas do Tailscale que estão online
+#   cs --ultima   (uso interno do cs @) entra na sessão usada por último, ou abre uma
 # Serve de `alias claude=cs`: subcomandos, -p e saída sem terminal vão direto ao claude.
 SB="$HOME/.local/share/cs/sidebar.py"
+
+case "$1" in
+  @)
+    if command -v tailscale >/dev/null 2>&1; then
+      echo "máquinas online no Tailscale (use: cs @<host do ssh>):"
+      tailscale status | awk '$0 !~ /offline/ && NF > 1 { print "  " $2 "  " $1 "  " $4 }'
+    else
+      echo "uso: cs @<host do ssh>   (ex.: cs @usuario@100.64.0.1)"
+    fi
+    exit 0 ;;
+  @*)
+    host=${1#@}; shift
+    # dentro do tmux: abre a máquina numa sessão local própria e troca para ela;
+    # as teclas alt+setas passam direto para o tmux de lá
+    if [ -n "$TMUX" ]; then
+      name="@$(printf %s "$host" | tr -c 'A-Za-z0-9-' '-')"
+      tmux has-session -t "=$name" 2>/dev/null ||
+        tmux new-session -d -s "$name" ssh -t "$host" '$HOME/.local/bin/cs --ultima' "$@"
+      exec tmux switch-client -t "=$name"
+    fi
+    exec ssh -t "$host" '$HOME/.local/bin/cs --ultima' "$@" ;;
+esac
+
 command -v tmux >/dev/null 2>&1 && [ -f "$SB" ] || exec claude "$@"
 [ -t 0 ] && [ -t 1 ] || exec claude "$@"
+
+if [ "$1" = "--ultima" ]; then
+  shift
+  if [ $# -eq 0 ]; then
+    name=$(python3 -I "$SB" last)
+    if [ -n "$name" ]; then
+      [ -n "$TMUX" ] && exec tmux switch-client -t "=$name"
+      exec tmux attach-session -t "=$name"
+    fi
+  fi
+  cd "$HOME" 2>/dev/null
+fi
+
 case "$1" in
   mcp|plugin|plugins|config|update|upgrade|doctor|install|setup-token|agents|auth|login|logout|migrate-installer|api-key|remote-control)
     exec claude "$@" ;;
