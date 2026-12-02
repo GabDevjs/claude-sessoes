@@ -4,6 +4,8 @@ import type { Register } from 'claude-code'
 import type { Scan, Sess } from '../types'
 
 const PANE = 'sessoes-hub'
+// trabalhando e sem nenhuma ação nova há tanto tempo: avisa
+const QUIET_MS = 10 * 60 * 1000
 // largura da coluna lateral: o fluxo do agente fica com o resto da tela
 const SIDE = 44
 // o spinner do Claude Code
@@ -102,16 +104,107 @@ def tail_meta(path):
     return title, prompt
 def jsonl_for(cwd, sid):
     return os.path.join(H, 'projects', re.sub(r'[^A-Za-z0-9]', '-', cwd), sid + '.jsonl')
-by = {}
+# o que a sessão está fazendo (mesma regra da barra do tmux, bin/sidebar.py)
+import datetime
+def _iso_ms(ts):
+    try:
+        return int(datetime.datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def describe(name, inp):
+    """Uma ferramenta chamada, em poucas palavras: '$ npm run test', '✎ order.ts'…"""
+    inp = inp if isinstance(inp, dict) else {}
+    base = lambda p: os.path.basename(str(p or '').rstrip('/')) or str(p or '')
+    if name == 'Bash':
+        return '$ ' + ' '.join(str(inp.get('description') or inp.get('command') or '').split())
+    if name in ('Edit', 'MultiEdit', 'Write', 'NotebookEdit'):
+        return '✎ ' + base(inp.get('file_path') or inp.get('notebook_path'))
+    if name == 'Read':
+        return '◌ lendo ' + base(inp.get('file_path'))
+    if name in ('Grep', 'Glob'):
+        return '⌕ ' + str(inp.get('pattern') or '')
+    if name in ('Task', 'Agent'):
+        return '◇ ' + str(inp.get('description') or inp.get('subagent_type') or 'agente')
+    if name in ('WebFetch', 'WebSearch'):
+        return '↗ ' + str(inp.get('query') or inp.get('url') or 'web')
+    if name == 'Skill':
+        return '✦ ' + str(inp.get('skill') or inp.get('name') or 'skill')
+    if name.startswith('mcp__'):
+        return '⚙ ' + name.split('__')[-1].replace('_', ' ')
+    if name in ('TodoWrite', 'TaskCreate', 'TaskUpdate'):
+        return '☰ atualizando tarefas'
+    return '⚙ ' + name
+
+
+def last_action(path, limit=300000):
+    """(o que está fazendo, desde quando em ms) pela última linha útil do histórico."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - limit))
+            lines = f.read().splitlines()
+    except Exception:
+        return '', 0
+    for raw in reversed(lines):
+        if b'"type":"assistant"' not in raw and b'"tool_result"' not in raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        at = _iso_ms(o.get('timestamp') or '')
+        content = (o.get('message') or {}).get('content') or []
+        if not isinstance(content, list):
+            continue
+        if o.get('type') == 'user' and any(isinstance(c, dict) and c.get('type') == 'tool_result' for c in content):
+            return '✻ pensando', at
+        if o.get('type') == 'assistant':
+            tools = [c for c in content if isinstance(c, dict) and c.get('type') == 'tool_use']
+            if tools:
+                return describe(tools[-1].get('name') or '', tools[-1].get('input')), at
+            if any(isinstance(c, dict) and c.get('type') == 'text' for c in content):
+                return '✻ escrevendo', at
+    return '', 0
+def activity(path):
+    subs = glob.glob(os.path.join(path[:-6], 'subagents', '*.jsonl'))
+    try: mt = [os.path.getmtime(path)] + [os.path.getmtime(x) for x in subs]
+    except Exception: return '', 0, 0
+    doing, at = last_action(path)
+    if doing.startswith('◇') and subs:
+        inner, sat = last_action(max(subs, key=os.path.getmtime), 120000)
+        if inner and not inner.startswith('✻'): doing, at = doing + ' › ' + inner, max(at, sat)
+    return doing, at, int(max(mt) * 1000)
+# O Claude Code pode rodar a conversa num motor em segundo plano (kind "bg"),
+# filho do processo da janela: as duas entradas do registro são a MESMA
+# conversa. Vira um cartão só: conversa e status do motor, janela/tmux/tty do
+# processo de cima. O motor nunca aparece sozinho (fechar ele mata a conversa).
+raw = {}
 for f in glob.glob(os.path.join(H, 'sessions', '*.json')):
     try: d = json.load(open(f))
     except Exception: continue
     pid = d.get('pid')
-    if not pid or not alive(pid): continue
-    sid = d.get('sessionId', ''); cwd = d.get('cwd', '')
+    if pid and alive(pid): raw[pid] = d
+hosted = {}
+for epid in raw:
+    q = parent(epid)
+    for _ in range(12):
+        if q <= 1: break
+        if q in raw:
+            hosted[epid] = q; break
+        q = parent(q)
+windows = set(hosted.values())
+by = {}
+for epid, d in raw.items():
+    if epid in windows: continue
+    pid = hosted.get(epid, epid)
+    wd = raw[pid]
+    sid = d.get('sessionId', ''); cwd = d.get('cwd') or wd.get('cwd', '')
     try: tty = os.readlink('/proc/%d/fd/0' % pid).replace('/dev/', '')
     except Exception: tty = ''
-    me = pid in anc or sid == self_id
+    me = pid in anc or epid in anc or sid == self_id
+    d = dict(d, tmux=wd.get('tmux'))
     try:
         ask = json.load(open(os.path.expanduser('~/.local/state/cs/asking/%s.json' % sid))).get('what', '')
     except Exception:
@@ -133,10 +226,13 @@ for f in glob.glob(os.path.join(H, 'sessions', '*.json')):
         s['isSelf'] = s['isSelf'] or old['isSelf']
     by[sid] = s
 out = list(by.values())
+for s in out:
+    if s['isSelf']: self_pid = s['pid']  # a janela desta conversa
 keep = []
 for s in out:
     s['peers'] = peers.get(s['id'], [])
     s['title'], s['prompt'] = tail_meta(jsonl_for(s['cwd'], s['id']))
+    s['doing'], s['doingAt'], s['activeAt'] = activity(jsonl_for(s['cwd'], s['id']))
     s['isEmpty'] = not s['title'] and not s['prompt']
     # sessão vazia em segundo plano, ociosa e sem ninguém olhando há 10 min: encerra
     if (reap and s['isEmpty'] and s['tmux'] and not s['isSelf'] and s['status'] == 'idle'
@@ -165,9 +261,20 @@ for p in sorted(glob.glob(os.path.join(H, 'projects', enc + '*', '*.jsonl')), ke
     title, prompt = tail_meta(p)
     if not title and not prompt: continue
     out.append(dict(id=sid, pid=0, name='', title=title, prompt=prompt, cwd=cwd, status='closed',
-        updatedAt=int(os.path.getmtime(p) * 1000), tmux='', tty='', isSelf=False, copies=0, startedAt=0, isEmpty=False, peers=[]))
+        updatedAt=int(os.path.getmtime(p) * 1000), tmux='', tty='', isSelf=False, copies=0, startedAt=0, isEmpty=False, peers=[], asking='',
+        doing='', doingAt=0, activeAt=0))
     n += 1
     if n >= 6: break
+# o motor em segundo plano não herda TMUX/TMUX_PANE: o tmux da janela vem do registro
+if not self_tmux:
+    self_tmux = next((s['tmux'] for s in out if s['isSelf'] and s['tmux']), '')
+self_client = ''
+if self_tmux:
+    try:
+        self_client = subprocess.run(['tmux', 'list-clients', '-t', '=' + self_tmux, '-F', '#{client_name}'],
+            capture_output=True, text=True, timeout=3).stdout.split('\n')[0].strip()
+    except Exception:
+        pass
 has_sidebar = False
 if self_tmux:
     try:
@@ -175,8 +282,8 @@ if self_tmux:
             capture_output=True, text=True, timeout=3).stdout.strip())
     except Exception:
         pass
-print(json.dumps(dict(inTmux=bool(os.environ.get('TMUX')), selfPid=self_pid, selfTmux=self_tmux,
-    hasSidebar=has_sidebar, list=out)))
+print(json.dumps(dict(inTmux=bool(os.environ.get('TMUX')) or bool(self_tmux), selfPid=self_pid, selfTmux=self_tmux,
+    selfClient=self_client, hasSidebar=has_sidebar, list=out)))
 `
 
 // pasta em que esta janela abriu o Claude (session.start); define as recentes
@@ -194,6 +301,7 @@ function inCtx(dir: string) {
 const ASK = String.raw`
 import json, os, re, sys, subprocess, time, shutil
 sid, what, title = sys.argv[1], sys.argv[2], sys.argv[3]
+win = sys.argv[4] if len(sys.argv) > 4 else ''  # sessão do tmux da janela (o motor não tem TMUX)
 d = os.path.expanduser('~/.local/state/cs/asking')
 os.makedirs(d, exist_ok=True)
 p = os.path.join(d, sid + '.json')
@@ -208,9 +316,9 @@ words = {'permission prompt': 'pedindo permissão', 'input needed': 'esperando s
          'dialog open': 'com uma pergunta aberta', 'goal proposal': 'propondo um objetivo',
          'sandbox request': 'pedindo acesso'}
 pane = os.environ.get('TMUX_PANE')
-if pane and os.environ.get('TMUX'):
+if win or (pane and os.environ.get('TMUX')):
     try:
-        sess = subprocess.run(['tmux', 'display-message', '-p', '-t', pane, '#S'], capture_output=True, text=True, timeout=3).stdout.strip()
+        sess = win or subprocess.run(['tmux', 'display-message', '-p', '-t', pane, '#S'], capture_output=True, text=True, timeout=3).stdout.strip()
         flags = subprocess.run(['tmux', 'list-clients', '-t', '=' + sess, '-F', '#{client_flags}'], capture_output=True, text=True, timeout=3).stdout
         if 'focused' in flags:
             sys.exit(0)
@@ -250,7 +358,13 @@ async function markAsking($: any, what: string) {
   const id: string = await $.session.id()
   const me = (await read($, sessions)).find(s => s.isSelf)
   const title = oneLine(me?.title || me?.prompt || '').slice(0, 60)
-  await $.process.run(['python3', '-I', '-c', ASK, id, what, title], { timeoutMs: 10000 })
+  await $.process.run(['python3', '-I', '-c', ASK, id, what, title, me?.tmux ?? ''], { timeoutMs: 10000 })
+}
+
+// cliente do tmux desta janela: o motor em segundo plano não tem cliente "atual"
+let selfClient = ''
+async function clientArg($: any): Promise<string[]> {
+  return selfClient ? ['-c', selfClient] : []
 }
 
 async function scan($: any, reap = false): Promise<Scan> {
@@ -290,6 +404,7 @@ async function refresh($: any) {
     )
     await update($, sessions, () => got.list)
     await update($, inTmux, () => got.inTmux)
+    selfClient = got.selfClient ?? ''
     await lookOnce($, got.inTmux)
     await update($, sidebar, () => got.hasSidebar)
     if (got.hasSidebar) await $.ui.close({ id: PANE })
@@ -326,7 +441,7 @@ async function guard($: any) {
   if (working) {
     if (got.inTmux && got.selfTmux) {
       $.ui.toast(`Esta conversa está trabalhando em ${working.tmux}: indo para lá`)
-      await $.process.run(['tmux', 'switch-client', '-t', `=${working.tmux}`])
+      await $.process.run(['tmux', 'switch-client', ...(got.selfClient ? ['-c', got.selfClient] : []), '-t', `=${working.tmux}`])
       await $.process.run(['tmux', 'kill-session', '-t', `=${got.selfTmux}`])
       return
     }
@@ -519,7 +634,7 @@ export const register: Register = on => {
     const enter = async (name: string) => {
       if (tmuxHere) {
         await say(`→ ${name}`)
-        const r = await $.process.run(['tmux', 'switch-client', '-t', name])
+        const r = await $.process.run(['tmux', 'switch-client', ...(await clientArg($)), '-t', name])
         if (r.exitCode !== 0) throw new Error(r.stderr.trim() || 'tmux switch-client falhou')
         return
       }
@@ -704,7 +819,18 @@ export const register: Register = on => {
               </Text>
             )}
           </Button>
-          {s.prompt !== '' && (
+          {s.status === 'busy' && s.doing !== '' && !s.asking && (
+            <Text color="inactive">
+              {'  '}
+              {fit(oneLine(s.doing), inner - 2)}
+            </Text>
+          )}
+          {s.status === 'busy' && s.activeAt > 0 && now - s.activeAt >= QUIET_MS && (
+            <Text color="warning" bold>
+              {'  '}⚠ sem atividade há {ago(s.activeAt, now)}
+            </Text>
+          )}
+          {s.prompt !== '' && (s.status !== 'busy' || s.doing === '' || s.asking !== '') && (
             <Button key={`prompt-${s.id}`} onPress={go(s)} plain>
               <Text color="inactive" italic>
                 {'  '}

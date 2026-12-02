@@ -27,8 +27,16 @@ nem deixar outra cópia aberta.
   desses, usa a notificação do desktop (`notify-send` ou a do macOS).
 - `×` ao lado de cada sessão fecha ela (clique duas vezes). Não aparece na
   sessão em que você está nem na que segura uma janela aberta.
-- `alt+↓` vai primeiro para a sessão que está pedindo algo, depois para a que
-  terminou há mais tempo e você ainda não viu;
+- **Responder sem sair daqui**: `alt+↓` (ou clicar numa sessão com `?`) abre
+  uma janela por cima com o pedido como está na tela do Claude. `1`-`9`
+  respondem com a opção dele, `↵` entra na sessão, `tab` vai para o próximo
+  pedido, `esc` fecha. Respondido, a janela passa sozinha para o próximo.
+- **O que cada sessão está fazendo**: o cartão mostra a última ação
+  (`$ npm run test`, `✎ order.ts`, `◇ agente › $ …`) e há quanto tempo ela
+  trabalha. Trabalhando e sem nenhuma ação nova há 10 minutos, aparece
+  `⚠ sem atividade`.
+- Sem nada pedindo, `alt+↓` vai para a sessão que terminou há mais tempo e
+  você ainda não viu;
   apertando de novo, para a seguinte. `alt+↑` volta para onde você estava.
 - `cs @máquina` entra nas sessões de outra máquina pelo ssh (Tailscale, por
   exemplo), direto na última que você usou lá. As sessões continuam rodando lá

@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-const base = { name: '', prompt: '', asking: '', cwd: '/home/x/projetos/app', updatedAt: 1, tmux: '', tty: '', isSelf: false, copies: 1, startedAt: 1, isEmpty: false, peers: [] as unknown[] }
+const base = { name: '', prompt: '', asking: '', doing: '', doingAt: 0, activeAt: 0, cwd: '/home/x/projetos/app', updatedAt: 1, tmux: '', tty: '', isSelf: false, copies: 1, startedAt: 1, isEmpty: false, peers: [] as unknown[] }
 const FAKE = [
   { ...base, id: 'me', pid: 12, title: 'Esta janela', status: 'busy', tmux: 'cc-9', isSelf: true },
   { ...base, id: 'a1', pid: 10, title: 'Revisar o fluxo de login', prompt: 'vamos voltar ao fluxo', status: 'idle', tty: 'pts/1' },
@@ -411,5 +411,20 @@ test('× não encerra um processo que não é Claude (pid reaproveitado)', async
   await ui.press({ key: 'x-a1' })
   expect(killed(calls)).toBe(false)
   expect(await ui.find({ type: 'Text', text: /já não existe/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('sessão trabalhando mostra o que está fazendo e avisa quando fica em silêncio', async ($, on) => {
+  const now = 1000 * 60 * 60
+  const list = FAKE.map(x =>
+    x.id === 'b2'
+      ? { ...x, status: 'busy', doing: '$ npm run test', doingAt: now - 60000, activeAt: now - 60000 }
+      : x.id === 'me'
+        ? { ...x, status: 'busy', doing: '✎ order.ts', doingAt: now, activeAt: now - 15 * 60000 }
+        : x,
+  )
+  const ui = await mount($, on, [], { scan: { inTmux: false, selfPid: 12, selfTmux: '', hasSidebar: false, list } })
+  expect(await ui.find({ type: 'Text', text: /\$ npm run test/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /sem atividade há 15m/ })).toBeTruthy()
   await ui.unmount()
 })

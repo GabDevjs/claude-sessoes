@@ -20,6 +20,10 @@ export type Sess = {
   isEmpty: boolean
   /** o que ela está esperando de você ('' = nada): permission prompt, input needed… */
   asking: string
+  /** a última ação ('$ npm run test', '✎ order.ts', '◇ agente › …'), desde quando, e a última atividade (ms) */
+  doing: string
+  doingAt: number
+  activeAt: number
   /** cada processo vivo dessa sessão; isMe = o desta janela */
   peers: Peer[]
 }
@@ -37,7 +41,7 @@ export type Peer = {
   attached: boolean
 }
 
-export type Scan = { inTmux: boolean; selfPid: number; selfTmux: string; hasSidebar: boolean; list: Sess[] }
+export type Scan = { inTmux: boolean; selfPid: number; selfTmux: string; selfClient?: string; hasSidebar: boolean; list: Sess[] }
 
 declare module 'claude-code' {
   interface PluginState {
