@@ -27,8 +27,11 @@ import time
 
 H = os.path.expanduser('~/.claude')
 SELF = os.path.abspath(__file__)
-WIDTH = 38
-PAD = 2  # folga entre o texto da barra e a linha que a separa do Claude
+WIDTH = 40
+# A barra desenha a própria divisória, com folga dos dois lados:
+#   texto · 2 de folga · │ · 1 em branco · borda do tmux (em branco) · Claude
+PAD = 2
+EDGE = 2  # a divisória e a coluna em branco depois dela
 ASK_DIR = os.path.expanduser('~/.local/state/cs/asking')  # sessões pedindo algo (o mod grava)
 SPIN = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢']
 EMPTY_MS = 10 * 60 * 1000
@@ -68,6 +71,7 @@ def add_sidebar(name, claude_pane, cwd):
     side = tmux('split-window', '-h', '-b', '-l', str(WIDTH), '-t', claude_pane, '-c', cwd or os.getcwd(),
                 '-P', '-F', '#{pane_id}', 'python3', '-I', SELF, check=True).stdout.strip()
     tmux('set-option', '-t', '=' + name + ':', '@cs-sidebar', side)
+    blank_border(claude_pane)
     tmux('set-option', '-t', '=' + name + ':', '@cs-claude', claude_pane)
     tmux('select-pane', '-t', claude_pane)
     return side
@@ -98,10 +102,20 @@ def last():
     return best[0]
 
 
+def blank_border(pane):
+    """A borda do tmux entre a barra e o Claude fica invisível (vira folga): a
+    linha que aparece é a que a barra desenha. Só na janela do cs."""
+    for opt in ('pane-border-style', 'pane-active-border-style'):
+        tmux('set-option', '-w', '-t', pane, opt, 'fg=colour237,hidden')
+
+
 def ensure():
     r = tmux('list-sessions', '-F', '#{session_name}\t#{@cs-sidebar}')
     for line in r.stdout.splitlines():
         name, _, side = line.partition('\t')
+        if name.startswith('cc-') and side:
+            blank_border(side)
+            tmux('resize-pane', '-t', side, '-x', str(WIDTH))
         if not name.startswith('cc-') or side:
             continue
         panes = tmux('list-panes', '-t', '=' + name, '-F', '#{pane_id}\t#{pane_current_command}\t#{pane_current_path}').stdout
@@ -416,6 +430,7 @@ def colors():
         'subtle': 242 if rich else curses.COLOR_WHITE,
         'inactive': 246 if rich else curses.COLOR_WHITE,
         'shine': 223 if rich else curses.COLOR_YELLOW,
+        'line': 237 if rich else curses.COLOR_WHITE,
         'text': -1,
     }
     for i, (k, fg) in enumerate(table.items(), start=1):
@@ -549,7 +564,9 @@ class Sidebar:
         scr = self.scr
         scr.erase()
         h, w = scr.getmaxyx()
-        w -= PAD
+        for row in range(h):  # a divisória, com uma coluna em branco depois
+            self.put(row, w - EDGE, '│', C['line'])
+        w -= PAD + EDGE
         inner = w - 4
         spin = SPIN[int(time.time() / 0.14) % len(SPIN)]
         live = [s for s in self.items if s['status'] != 'closed']
