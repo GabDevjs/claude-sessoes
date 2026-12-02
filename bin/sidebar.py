@@ -10,6 +10,8 @@ Uso:
   sidebar.py                 desenha a barra (roda dentro do pane da esquerda)
   sidebar.py new DIR [args]  cria uma sessão com o layout e imprime o nome
   sidebar.py ensure          põe a barra nas sessões cc-* que ainda não têm
+  sidebar.py go next|prev SESSÃO CLIENTE
+                             vai para a sessão de baixo/de cima da lista (alt+→/alt+←)
 """
 import curses
 import glob
@@ -39,8 +41,14 @@ def tmux(*args, check=False):
 def look():
     for k, v in (('mouse', 'on'), ('status', 'off'), ('detach-on-destroy', 'off'),
                  ('pane-border-style', 'fg=colour237'), ('pane-active-border-style', 'fg=colour237'),
-                 ('focus-events', 'on')):
+                 ('focus-events', 'on'), ('message-style', 'fg=colour173,bg=default,bold'),
+                 ('display-time', '2500')):
         tmux('set-option', '-g', k, v)
+    # alt+← / alt+→ trocam de sessão na ordem da barra; fora das sessões cc-* a
+    # tecla chega ao programa como sempre
+    for key, way in (('M-Left', 'prev'), ('M-Right', 'next')):
+        cmd = "run-shell -b \"python3 -I '%s' go %s '#{session_name}' '#{client_name}'\"" % (SELF, way)
+        tmux('bind-key', '-n', key, 'if-shell', '-F', '#{m:cc-*,#{session_name}}', cmd, 'send-keys ' + key)
 
 
 def add_sidebar(name, claude_pane, cwd):
@@ -165,7 +173,7 @@ def in_ctx(cwd, ctx):
     return ctx in ('', '/') or cwd == ctx or cwd.startswith(ctx + '/')
 
 
-def scan(ctx=''):
+def scan(ctx='', recents=True):
     """ctx = pasta em que o Claude desta sessão abriu: as recentes são só dela."""
     ctx = ctx.rstrip('/')
     hosts = set()
@@ -197,7 +205,7 @@ def scan(ctx=''):
         except Exception:
             tty = ''
         s = dict(id=sid, pid=pid, cwd=cwd, status='busy' if d.get('status') == 'busy' else 'idle',
-                 updatedAt=d.get('updatedAt') or d.get('startedAt') or 0,
+                 updatedAt=d.get('updatedAt') or d.get('startedAt') or 0, startedAt=d.get('startedAt') or 0,
                  tmux=(d.get('tmux') or '').split(':')[0], tty=tty, copies=1)
         peers.setdefault(sid, []).append(dict(pid=pid, tmux=s['tmux'], tty=tty, isHost=pid in hosts,
                                               attached=bool(s['tmux']) and att.get(s['tmux'], True)))
@@ -212,6 +220,9 @@ def scan(ctx=''):
     for s in out:
         s['title'], s['prompt'] = meta(jsonl_for(s['cwd'], s['id']))
         s['peers'] = peers.get(s['id'], [])
+        s['seen'] = any(p['attached'] for p in s['peers'])
+    if not recents:
+        return out
     n = 0
     # a pasta do projeto é o cwd com tudo que não é letra ou número trocado por '-':
     # o prefixo já separa as candidatas; o cwd gravado no histórico confirma
@@ -226,7 +237,7 @@ def scan(ctx=''):
         title, prompt = meta(p)
         if not title and not prompt:
             continue
-        out.append(dict(id=sid, pid=0, cwd=cwd, status='closed', updatedAt=int(os.path.getmtime(p) * 1000),
+        out.append(dict(id=sid, pid=0, cwd=cwd, status='closed', updatedAt=int(os.path.getmtime(p) * 1000), startedAt=0,
                         tmux='', tty='', copies=0, title=title, prompt=prompt, peers=[]))
         n += 1
         if n >= 6:
@@ -234,13 +245,54 @@ def scan(ctx=''):
     return out
 
 
+def arrange(items, here, ctx):
+    """Ordem da barra e das setas: vivas desta pasta, recentes, vivas de outras
+    pastas. As vivas ficam na ordem em que abriram: a lista não pula quando uma
+    sessão começa ou termina de trabalhar."""
+    for s in items:
+        s['isSelf'] = bool(here) and s['tmux'] == here and s['status'] != 'closed'
+        s['group'] = 1 if s['status'] == 'closed' else (0 if s['isSelf'] or in_ctx(s['cwd'], ctx) else 2)
+    items.sort(key=lambda s: (s['group'], -s['updatedAt'] if s['group'] == 1 else s.get('startedAt') or 0, s['id']))
+    return items
+
+
+def self_ctx(items, here):
+    mine = next((s for s in items if s['tmux'] == here and s['status'] != 'closed' and s['cwd']), None)
+    if mine:
+        return mine['cwd']
+    claude = tmux('show-options', '-t', '=' + here + ':', '-v', '@cs-claude').stdout.strip()
+    if claude:
+        path = tmux('display-message', '-p', '-t', claude, '#{pane_current_path}').stdout.strip()
+        if path:
+            return path
+    return ''
+
+
 # ── ações ────────────────────────────────────────────────────────────────────
-def enter(name, here):
+def enter(name, here, client=None):
     # volta o foco do Claude desta sessão antes de sair, para cair nele na volta
     claude = tmux('show-options', '-t', '=' + here + ':', '-v', '@cs-claude').stdout.strip()
     if claude:
         tmux('select-pane', '-t', claude)
-    tmux('switch-client', '-t', '=' + name, check=True)
+    tmux('switch-client', *(['-c', client] if client else []), '-t', '=' + name, check=True)
+
+
+def go(way, here, client):
+    """alt+→ / alt+←: a sessão de baixo / de cima na lista da barra, só as do tmux."""
+    items = scan(recents=False)
+    ctx = self_ctx(items, here)
+    live = [s for s in arrange(items, here, ctx) if s['status'] != 'closed' and s['tmux']]
+    names = [s['tmux'] for s in live]
+    if here not in names or len(live) < 2:
+        tmux('display-message', '-c', client, ' ✻ nenhuma outra sessão no tmux')
+        return
+    i = names.index(here)
+    t = live[(i + (1 if way == 'next' else -1)) % len(live)]
+    enter(t['tmux'], here, client)
+    k = live.index(t) + 1
+    title = fit(t.get('title') or t.get('prompt') or t['id'][:8], 50)
+    icon = '✻' if t['status'] == 'busy' else '●'
+    tmux('display-message', '-c', client, ' %s %s  %d/%d' % (icon, title, k, len(live)))
 
 
 def resume(s, here):
@@ -288,6 +340,7 @@ def colors():
         'error': 167 if rich else curses.COLOR_RED,
         'subtle': 242 if rich else curses.COLOR_WHITE,
         'inactive': 246 if rich else curses.COLOR_WHITE,
+        'shine': 223 if rich else curses.COLOR_YELLOW,
         'text': -1,
     }
     for i, (k, fg) in enumerate(table.items(), start=1):
@@ -326,19 +379,21 @@ class Sidebar:
         self.focused = False
         self.last_scan = 0.0
         self.ctx = ''  # pasta em que o Claude desta sessão abriu
+        self.prev = {}  # status de cada sessão no ciclo anterior
+        self.done = {}  # id -> quando terminou de trabalhar sem ninguém olhando
 
     def context(self):
         # a sessão desta janela no registro diz a pasta; antes de ela aparecer,
         # vale a pasta do painel do Claude
-        mine = next((s for s in self.items if s.get('isSelf') and s['cwd']), None)
-        if mine:
-            return mine['cwd']
-        claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
-        if claude:
-            path = tmux('display-message', '-p', '-t', claude, '#{pane_current_path}').stdout.strip()
-            if path:
-                return path
-        return os.getcwd()
+        return self_ctx(self.items, self.here) or os.getcwd()
+
+    def notify(self, s):
+        """Uma sessão terminou de trabalhar: avisa na tela de quem está nesta sessão.
+        Só a barra da sessão que alguém está vendo avisa, então o aviso sai uma vez
+        por tela."""
+        title = fit(s.get('title') or s.get('prompt') or s['id'][:8], 46)
+        for c in tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split():
+            tmux('display-message', '-c', c, '-d', '4000', ' ✓ %s terminou  · alt+→ / clique para ir' % title)
 
     def say(self, m):
         self.msg, self.msg_at = m, time.time()
@@ -351,6 +406,23 @@ class Sidebar:
             except curses.error:
                 pass
 
+    def shimmer(self, y, x, text, base):
+        """Texto com um brilho que corre da esquerda para a direita (o "pensando" do Claude)."""
+        pos = int(time.time() / 0.08) % (len(text) + 8) - 4
+        for i, ch in enumerate(text):
+            d = abs(i - pos)
+            attr = (C['shine'] | curses.A_BOLD) if d == 0 else (C['claude'] | curses.A_BOLD) if d == 1 else base
+            self.put(y, x + i, ch, attr)
+
+    def fresh(self, sid):
+        """Terminou há pouco: pisca nos primeiros segundos, depois fica marcado até alguém ver."""
+        t = self.done.get(sid)
+        if t is None:
+            return None
+        if time.time() - t < 6:
+            return 'pulse' if int(time.time() * 3) % 2 else 'on'
+        return 'on'
+
     def refresh_data(self):
         if not self.ctx:
             self.ctx = self.context()
@@ -359,17 +431,22 @@ class Sidebar:
         except Exception as e:  # noqa
             self.say('✗ ' + str(e)[:60])
             return
-        order = {'busy': 0, 'idle': 1, 'closed': 2}
         moved = False
         for s in got:
-            s['isSelf'] = s['tmux'] == self.here and s['status'] != 'closed'
-            if s['isSelf'] and s['cwd'] and s['cwd'] != self.ctx:
+            if s['tmux'] == self.here and s['status'] != 'closed' and s['cwd'] and s['cwd'] != self.ctx:
                 self.ctx = s['cwd']  # o registro chegou: a pasta certa é a dele
                 moved = True
+        arrange(got, self.here, self.ctx)
+        # terminou de trabalhar e ninguém está olhando: marca e avisa uma vez
+        now = time.time()
         for s in got:
-            # grupo: 0 vivas nesta pasta, 1 recentes, 2 vivas de outras pastas
-            s['group'] = 1 if s['status'] == 'closed' else (0 if s['isSelf'] or in_ctx(s['cwd'], self.ctx) else 2)
-        got.sort(key=lambda s: (not s['isSelf'], s['group'], order[s['status']], -s['updatedAt']))
+            was = self.prev.get(s['id'])
+            if was == 'busy' and s['status'] == 'idle' and not s['isSelf'] and not s.get('seen'):
+                self.done[s['id']] = now
+                self.notify(s)
+            if s['id'] in self.done and (s.get('seen') or s['isSelf'] or s['status'] != 'idle'):
+                del self.done[s['id']]  # alguém foi ver (ou voltou a trabalhar)
+        self.prev = {s['id']: s['status'] for s in got}
         keep = self.items[self.cur]['id'] if 0 <= self.cur < len(self.items) else None
         self.items = got
         ids = [s['id'] for s in got]
@@ -400,8 +477,14 @@ class Sidebar:
 
         self.put(0, 1, (spin if busy else '✻') + ' ', C['claude'])
         self.put(0, 3, 'Sessões', curses.A_BOLD)
-        count = '%d trabalhando' % busy if busy else '%d abertas' % len(live)
-        self.put(0, max(12, w - len(count) - 1), count, C['subtle'])
+        news = len(self.done)
+        count = ('%d ✓ · ' % news if news else '') + ('%d trabalhando' % busy if busy else '%d abertas' % len(live))
+        cx = max(12, w - len(count) - 1)
+        if news:
+            self.put(0, cx, '%d ✓' % news, C['success'] | curses.A_BOLD)
+            self.put(0, cx + len('%d ✓' % news), count[len('%d ✓' % news):], C['subtle'])
+        else:
+            self.put(0, cx, count, C['subtle'])
         # + nova sessão: abre a lista de pastas; clicar numa pasta cria a sessão nela
         self.put(1, 2, '+', C['claude'] | curses.A_BOLD)
         self.put(1, 4, 'nova sessão', (curses.A_BOLD if self.picker else 0) | (0 if self.picker else C['inactive']))
@@ -425,10 +508,13 @@ class Sidebar:
         for s in here:
             i = self.items.index(s)
             sel = self.focused and i == self.cur
+            fr = self.fresh(s['id'])
             if s['status'] == 'busy':
                 icon, color, word = spin, C['claude'], 'trabalhando'
             elif s['isSelf']:
                 icon, color, word = '●', C['claude'], 'aqui'
+            elif fr:
+                icon, color, word = '✓', C['success'] | (curses.A_BOLD if fr == 'pulse' else 0), 'terminou'
             else:
                 icon, color, word = '●', C['success'], 'esperando'
             where = '' if s['isSelf'] else (s['tmux'][3:] if s['tmux'] else s['tty'])
@@ -447,8 +533,15 @@ class Sidebar:
             self.put(y, 2, '❯' if sel else icon, C['claude'] if sel else color)
             self.put(y, 4, title, curses.A_BOLD if (s['isSelf'] or sel) else 0)
             self.put(y, w - len(age) - 2, age, C['subtle'])
-            meta_line = ' · '.join(x for x in (word, where, path) if x)
-            self.put(y + 1, 4, fit(meta_line, inner - 2), color | (0 if s['status'] == 'busy' else curses.A_DIM))
+            meta_line = fit(' · '.join(x for x in (word, where, path) if x), inner - 2)
+            if s['status'] == 'busy':
+                self.shimmer(y + 1, 4, word, C['claude'])
+                self.put(y + 1, 4 + len(word), meta_line[len(word):], C['claude'] | curses.A_DIM)
+            elif fr:
+                self.put(y + 1, 4, word, color | curses.A_BOLD)
+                self.put(y + 1, 4 + len(word), meta_line[len(word):], C['success'] | curses.A_DIM)
+            else:
+                self.put(y + 1, 4, meta_line, color | curses.A_DIM)
             if s.get('prompt'):
                 self.put(y + 2, 4, fit(s['prompt'], inner - 2), C['inactive'] | curses.A_ITALIC)
             y += lines
@@ -490,7 +583,8 @@ class Sidebar:
                 sel = self.focused and i == self.cur
                 age = ago(s['updatedAt'])
                 busy_s = s['status'] == 'busy'
-                icon, color = (spin, C['claude']) if busy_s else ('●', C['success'])
+                fr = self.fresh(s['id'])
+                icon, color = (spin, C['claude']) if busy_s else ('✓', C['success'] | (curses.A_BOLD if fr == 'pulse' else 0)) if fr else ('●', C['success'])
                 folder = ' · ' + fit(os.path.basename(s['cwd']) or '/', max(6, inner // 3))
                 self.put(y, 2, '❯' if sel else icon, C['claude'] if sel else color)
                 title = fit(s.get('title') or s.get('prompt') or s['id'][:8], inner - len(age) - len(folder) - 3)
@@ -512,7 +606,7 @@ class Sidebar:
             self.put(h - 3, 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
         if self.help:
             self.put(h - 2, 2, fit('↵ abrir  n nova  x fechar  j/k', inner), C['subtle'])
-            self.put(h - 1, 2, fit('r atualizar  ? esconder', inner), C['subtle'])
+            self.put(h - 1, 2, fit('alt+←/→ trocar  r  ? esconder', inner), C['subtle'])
         else:
             self.put(h - 1, 2, '? atalhos', C['subtle'])
         scr.noutrefresh()
@@ -524,6 +618,7 @@ class Sidebar:
             return
         s = self.items[i]
         self.cur = i
+        self.done.pop(s['id'], None)
         if s.get('isSelf'):
             claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
             if claude:
@@ -664,6 +759,12 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'new':
         cwd = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
         print(new_session(cwd, sys.argv[3:]))
+        return
+    if len(sys.argv) > 4 and sys.argv[1] == 'go':
+        try:
+            go(sys.argv[2], sys.argv[3], sys.argv[4])
+        except Exception as e:  # noqa
+            tmux('display-message', '-c', sys.argv[4], ' ✗ ' + str(e)[:60])
         return
     if len(sys.argv) > 1 and sys.argv[1] == 'ensure':
         ensure()

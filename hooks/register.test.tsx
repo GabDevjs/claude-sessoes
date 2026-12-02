@@ -17,7 +17,7 @@ const PANE = {
 
 const opened = { n: 0, closed: 0 }
 const toasts: string[] = []
-type Opts = { busy?: boolean; inTmux?: boolean; exists?: string[]; scan?: unknown; realClock?: boolean; sidebar?: boolean; installOut?: string }
+type Opts = { busy?: boolean; inTmux?: boolean; exists?: string[]; scan?: unknown; realClock?: boolean; sidebar?: boolean; installOut?: string; scans?: unknown[] }
 
 function engine(on: any, calls: string[][], o: Opts = {}) {
   const list = FAKE.map(s => (s.id === 'a1' && o.busy ? { ...s, status: 'busy' } : s))
@@ -54,7 +54,7 @@ function engine(on: any, calls: string[][], o: Opts = {}) {
       return out('', (o.exists ?? []).includes((e.argv[3] ?? '').slice(1)) ? 0 : 1)
     if (e.argv[0] === 'kill' && e.argv[1] === '-0') return out('', 1) // já saiu
     if (e.argv[0] === 'python3')
-      return out(JSON.stringify(o.scan ?? { inTmux: !!o.inTmux, selfPid: 12, selfTmux: 'cc-9', hasSidebar: !!o.sidebar, list }))
+      return out(JSON.stringify((o.scans && (o.scans.length > 1 ? o.scans.shift() : o.scans[0])) ?? o.scan ?? { inTmux: !!o.inTmux, selfPid: 12, selfTmux: 'cc-9', hasSidebar: !!o.sidebar, list }))
     return out('')
   })
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
@@ -324,5 +324,28 @@ test('contexto da pasta: recentes dela, sessões de outras pastas numa linha', a
   expect(await ui.find({ type: 'Text', text: /outras pastas/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: / · kanban/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /Revisar o fluxo/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('outra sessão termina de trabalhar sem ninguém olhando: avisa num toast', async ($, on) => {
+  toasts.length = 0
+  const snap = (b2: string) => ({ inTmux: false, selfPid: 12, selfTmux: '', hasSidebar: false,
+    list: FAKE.map(x => (x.id === 'b2' ? { ...x, status: b2 } : x)) })
+  const ui = await mount($, on, [], { scans: [snap('busy'), snap('busy'), snap('idle')] })
+  await ui.press({ key: 'key-r' })
+  await ui.press({ key: 'key-r' })
+  expect(toasts.some(t => t.includes('Revisão terminou'))).toBe(true)
+  expect(toasts.some(t => t.includes('Esta janela'))).toBe(false)
+  await ui.unmount()
+})
+
+test('com a barra do tmux o toast fica com ela', async ($, on) => {
+  toasts.length = 0
+  const snap = (b2: string) => ({ inTmux: true, selfPid: 12, selfTmux: 'cc-9', hasSidebar: true,
+    list: FAKE.map(x => (x.id === 'b2' ? { ...x, status: b2 } : x)) })
+  const ui = await mount($, on, [], { scans: [snap('busy'), snap('busy'), snap('idle')] })
+  await ui.press({ key: 'key-r' })
+  await ui.press({ key: 'key-r' })
+  expect(toasts.some(t => t.includes('terminou'))).toBe(false)
   await ui.unmount()
 })

@@ -15,6 +15,11 @@ nem deixar outra cópia aberta.
 - Retomar uma conversa nunca cria uma segunda cópia. Abrir de novo uma conversa
   que já está aberta (`--continue`, `--resume`) leva você até ela.
 - Sessões vazias e paradas há 10 minutos fecham sozinhas.
+- `alt+←` / `alt+→` trocam para a sessão de cima / de baixo da lista, de
+  qualquer lugar da tela. A lista fica na ordem em que as sessões abriram, para
+  não pular quando uma começa ou termina de trabalhar.
+- Quando uma sessão que ninguém está vendo termina de trabalhar, aparece um
+  aviso embaixo da tela e um `✓` piscando na barra até você passar por ela.
 - Fora do tmux, o mod mostra o mesmo painel ao lado do chat.
 
 ## Instalação
@@ -60,6 +65,7 @@ sem terminal passam direto para o `claude`.
 | clique ou Enter | abre a sessão |
 | `n` ou `+ nova sessão` | nova sessão numa pasta |
 | `x` duas vezes | fecha uma sessão do tmux |
+| `alt+←` / `alt+→` | sessão de cima / de baixo (de qualquer pane) |
 | `j` / `k` | move a seleção |
 | `Esc` | volta o foco ao Claude |
 | `?` | mostra os atalhos |

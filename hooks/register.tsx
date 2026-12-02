@@ -190,9 +190,22 @@ async function scan($: any, reap = false): Promise<Scan> {
   return JSON.parse(r.stdout)
 }
 
+// status de cada sessão no ciclo anterior, para avisar quando uma termina
+let prevStatus: Record<string, string> | null = null
+
 async function refresh($: any) {
   try {
     const got = await scan($, true)
+    // terminou de trabalhar sem ninguém olhando: toast. Com a barra do tmux quem
+    // avisa é ela (uma vez por tela), então aqui não.
+    if (prevStatus && !got.hasSidebar) {
+      for (const s of got.list) {
+        const seen = s.peers.some(p => p.attached && p.tmux !== '')
+        if (prevStatus[s.id] === 'busy' && s.status === 'idle' && !s.isSelf && !seen)
+          $.ui.toast(`✓ ${fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), 50)} terminou · /sessoes para ir`)
+      }
+    }
+    prevStatus = Object.fromEntries(got.list.map(s => [s.id, s.status]))
     const order = { busy: 0, idle: 1, closed: 2 }
     got.list.sort(
       (a, b) =>
@@ -333,6 +346,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     cwd = e.cwd
     ctxDir = e.cwd
+    prevStatus = null
     await $.command.register({ name: 'sessoes', description: 'Painel com todas as sessões do Claude Code da máquina' })
     void installBin($)
     // com a barra lateral do tmux (cs), o painel de dentro do Claude não abre
@@ -500,6 +514,23 @@ export const register: Register = on => {
           : { icon: '○', color: 'inactive', word: '' }
     const where = (s: Sess) => (s.isSelf ? '' : s.tmux ? s.tmux.replace(/^cc-/, '') : s.tty)
 
+    // brilho correndo pela palavra, como o "pensando" do Claude
+    const Shimmer = (word: string, rest: string) => {
+      const pos = (tick % (word.length + 8)) - 4
+      return (
+        <Text>
+          {[...word].map((ch, i) => (
+            <Text key={`sh-${i}`} color={Math.abs(i - pos) === 0 ? 'warning' : 'claude'} bold={Math.abs(i - pos) <= 1}>
+              {ch}
+            </Text>
+          ))}
+          <Text color="claude" dimColor>
+            {rest}
+          </Text>
+        </Text>
+      )
+    }
+
     // A borda é só da sessão em que você está; a seleção (teclado) só aparece
     // com o painel em foco, como um ❯ discreto.
     const Card = (s: Sess) => {
@@ -530,9 +561,13 @@ export const register: Register = on => {
           </Box>
           <Button key={`meta-${s.id}`} onPress={go(s)} plain>
             <Text color="subtle">{'  '}</Text>
-            <Text color={l.color} dimColor={s.status !== 'busy'}>
-              {fit(meta, inner - 2)}
-            </Text>
+            {s.status === 'busy' ? (
+              Shimmer(l.word, fit(meta, inner - 2).slice(l.word.length))
+            ) : (
+              <Text color={l.color} dimColor>
+                {fit(meta, inner - 2)}
+              </Text>
+            )}
           </Button>
           {s.prompt !== '' && (
             <Button key={`prompt-${s.id}`} onPress={go(s)} plain>
