@@ -27,7 +27,9 @@ import time
 
 H = os.path.expanduser('~/.claude')
 SELF = os.path.abspath(__file__)
-WIDTH = 36
+WIDTH = 38
+PAD = 2  # folga entre o texto da barra e a linha que a separa do Claude
+ASK_DIR = os.path.expanduser('~/.local/state/cs/asking')  # sessões pedindo algo (o mod grava)
 SPIN = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢']
 EMPTY_MS = 10 * 60 * 1000
 
@@ -191,6 +193,26 @@ def first_cwd(path):
     return cwd
 
 
+ASK_WORDS = {
+    'permission prompt': 'pedindo permissão',
+    'input needed': 'esperando sua resposta',
+    'dialog open': 'com uma pergunta aberta',
+    'goal proposal': 'propondo um objetivo',
+    'sandbox request': 'pedindo acesso',
+    'worker request': 'pedindo algo',
+}
+
+
+def asking(sid):
+    """O que a sessão está pedindo a você ('' se nada) e desde quando (ms)."""
+    try:
+        with open(os.path.join(ASK_DIR, sid + '.json')) as f:
+            d = json.load(f)
+        return ASK_WORDS.get(d.get('what', ''), 'pedindo algo'), int(d.get('at') or 0)
+    except Exception:
+        return '', 0
+
+
 def in_ctx(cwd, ctx):
     return ctx in ('', '/') or cwd == ctx or cwd.startswith(ctx + '/')
 
@@ -246,6 +268,7 @@ def scan(ctx='', recents=True):
         s['title'], s['prompt'] = meta(jsonl_for(s['cwd'], s['id']))
         s['peers'] = peers.get(s['id'], [])
         s['seen'] = any(p['attached'] for p in s['peers'])
+        s['asking'], s['askAt'] = asking(s['id'])
         # terminou depois da última vez que alguém olhou a sessão do tmux dela
         s['unread'] = (s['status'] == 'idle' and bool(s['tmux']) and not s['seen']
                        and s['since'] > seen_at.get(s['tmux'], 0))
@@ -313,7 +336,8 @@ def go(way, here, client):
     live = [s for s in arrange(items, here, ctx) if s['status'] != 'closed' and s['tmux']]
     names = [s['tmux'] for s in live]
     if way == 'wait':
-        queue = sorted((s for s in live if s['unread'] and s['tmux'] != here), key=lambda s: s['since'])
+        queue = sorted((s for s in live if (s['unread'] or s['asking']) and s['tmux'] != here),
+                       key=lambda s: (not s['asking'], s['askAt'] if s['asking'] else s['since']))
         if not queue:
             tmux('display-message', '-c', client, ' ✓ nenhuma sessão esperando você')
             return
@@ -323,7 +347,8 @@ def go(way, here, client):
         mark_seen(t['tmux'])
         rest = len(queue) - 1
         title = fit(t.get('title') or t.get('prompt') or t['id'][:8], 50)
-        tmux('display-message', '-c', client, ' ✓ %s%s' % (title, '  · mais %d esperando (alt+↓)' % rest if rest else ''))
+        head = '? %s · %s' % (title, t['asking']) if t['asking'] else '✓ ' + title
+        tmux('display-message', '-c', client, ' %s%s' % (head, '  · mais %d esperando (alt+↓)' % rest if rest else ''))
         return
     if here not in names or len(live) < 2:
         tmux('display-message', '-c', client, ' ✻ nenhuma outra sessão no tmux')
@@ -425,19 +450,24 @@ class Sidebar:
         self.ctx = ''  # pasta em que o Claude desta sessão abriu
         self.prev = {}  # status de cada sessão no ciclo anterior
         self.done = {}  # id -> quando terminou (ms) das que ninguém viu ainda
+        self.asked = {}  # id -> o que pedia no ciclo anterior
+        self.xhits = []  # (linha, coluna inicial, coluna final, ação) dos ×
 
     def context(self):
         # a sessão desta janela no registro diz a pasta; antes de ela aparecer,
         # vale a pasta do painel do Claude
         return self_ctx(self.items, self.here) or os.getcwd()
 
-    def notify(self, s):
+    def notify(self, s, ask=False):
         """Uma sessão terminou de trabalhar: avisa na tela de quem está nesta sessão.
         Só a barra da sessão que alguém está vendo avisa, então o aviso sai uma vez
         por tela."""
         title = fit(s.get('title') or s.get('prompt') or s['id'][:8], 46)
         for c in tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split():
-            tmux('display-message', '-c', c, '-d', '4000', ' ✓ %s terminou  · alt+↓ vai' % title)
+            if ask:
+                tmux('display-message', '-c', c, '-d', '6000', ' ? %s está %s  · alt+↓ vai' % (title, s['asking']))
+            else:
+                tmux('display-message', '-c', c, '-d', '4000', ' ✓ %s terminou  · alt+↓ vai' % title)
 
     def say(self, m):
         self.msg, self.msg_at = m, time.time()
@@ -484,8 +514,11 @@ class Sidebar:
         # terminou de trabalhar e ninguém está olhando: marca e avisa uma vez
         for s in got:
             was = self.prev.get(s['id'])
-            if was == 'busy' and s['status'] == 'idle' and not s['isSelf'] and not s.get('seen'):
+            if was == 'busy' and s['status'] == 'idle' and not s['isSelf'] and not s.get('seen') and not s.get('asking'):
                 self.notify(s)
+            if s.get('asking') and not self.asked.get(s['id']) and not s['isSelf'] and s['id'] in self.prev:
+                self.notify(s, ask=True)
+        self.asked = {s['id']: s.get('asking') for s in got}
         # "não visto" vem do tmux (@cs-seen): igual em todas as barras e no alt+↓
         self.done = {s['id']: s['since'] for s in got if s.get('unread') and not s['isSelf']}
         self.prev = {s['id']: s['status'] for s in got}
@@ -510,6 +543,7 @@ class Sidebar:
         scr = self.scr
         scr.erase()
         h, w = scr.getmaxyx()
+        w -= PAD
         inner = w - 4
         spin = SPIN[int(time.time() / 0.14) % len(SPIN)]
         live = [s for s in self.items if s['status'] != 'closed']
@@ -519,17 +553,23 @@ class Sidebar:
         busy = sum(1 for s in live if s['status'] == 'busy')
         self.hits = []
         self.acts = []
+        self.xhits = []
+        blink = int(time.time() * 3) % 2
 
         self.put(0, 1, (spin if busy else '✻') + ' ', C['claude'])
         self.put(0, 3, 'Sessões', curses.A_BOLD)
         news = len(self.done)
-        count = ('%d ✓ · ' % news if news else '') + ('%d trabalhando' % busy if busy else '%d abertas' % len(live))
-        cx = max(12, w - len(count) - 1)
-        if news:
-            self.put(0, cx, '%d ✓' % news, C['success'] | curses.A_BOLD)
-            self.put(0, cx + len('%d ✓' % news), count[len('%d ✓' % news):], C['subtle'])
-        else:
-            self.put(0, cx, count, C['subtle'])
+        asks = sum(1 for s in live if s.get('asking') and not s['isSelf'])
+        parts = [(('%d ?' % asks), C['warning'] | curses.A_BOLD)] if asks else []
+        parts += [(('%d ✓' % news), C['success'] | curses.A_BOLD)] if news else []
+        parts += [('%d trabalhando' % busy if busy else '%d abertas' % len(live), C['subtle'])]
+        cx = max(12, w - sum(len(t) for t, _ in parts) - 3 * (len(parts) - 1) - 1)
+        for k, (t, a) in enumerate(parts):
+            if k:
+                self.put(0, cx, ' · ', C['subtle'])
+                cx += 3
+            self.put(0, cx, t, a)
+            cx += len(t)
         # + nova sessão: abre a lista de pastas; clicar numa pasta cria a sessão nela
         self.put(1, 2, '+', C['claude'] | curses.A_BOLD)
         self.put(1, 4, 'nova sessão', (curses.A_BOLD if self.picker else 0) | (0 if self.picker else C['inactive']))
@@ -554,7 +594,10 @@ class Sidebar:
             i = self.items.index(s)
             sel = self.focused and i == self.cur
             fr = self.fresh(s['id'])
-            if s['status'] == 'busy':
+            ask = s.get('asking')
+            if ask:
+                icon, color, word = '?', C['warning'] | (curses.A_BOLD if blink else 0), ask
+            elif s['status'] == 'busy':
                 icon, color, word = spin, C['claude'], 'trabalhando'
             elif s['isSelf']:
                 icon, color, word = '●', C['claude'], 'aqui'
@@ -565,7 +608,7 @@ class Sidebar:
             where = '' if s['isSelf'] else (s['tmux'][3:] if s['tmux'] else s['tty'])
             path = '/'.join(s['cwd'].replace(os.path.expanduser('~'), '~').split('/')[-2:])
             age = ago(s['updatedAt'])
-            title = fit(s.get('title') or s['id'][:8], inner - len(age) - 3)
+            title = fit(s.get('title') or s['id'][:8], inner - len(age) - 5)
             lines = 3 if s.get('prompt') else 2
             top = y
             if s['isSelf']:
@@ -577,9 +620,13 @@ class Sidebar:
                 y += 1
             self.put(y, 2, '❯' if sel else icon, C['claude'] if sel else color)
             self.put(y, 4, title, curses.A_BOLD if (s['isSelf'] or sel) else 0)
-            self.put(y, w - len(age) - 2, age, C['subtle'])
+            self.put(y, w - len(age) - 4, age, C['subtle'])
+            self.xbtn(y, w, s)
             meta_line = fit(' · '.join(x for x in (word, where, path) if x), inner - 2)
-            if s['status'] == 'busy':
+            if ask:
+                self.put(y + 1, 4, word, color | curses.A_BOLD)
+                self.put(y + 1, 4 + len(word), meta_line[len(word):], C['warning'] | curses.A_DIM)
+            elif s['status'] == 'busy':
                 self.shimmer(y + 1, 4, word, C['claude'])
                 self.put(y + 1, 4 + len(word), meta_line[len(word):], C['claude'] | curses.A_DIM)
             elif fr:
@@ -594,7 +641,7 @@ class Sidebar:
             if s['copies'] > 1:
                 extra.append(('⚠ aberta %d× ao mesmo tempo' % s['copies'], C['warning']))
             if self.armed == s['id']:
-                extra.append(('x de novo fecha', C['error']))
+                extra.append(('× de novo fecha', C['error']))
             if self.armed == 'move:' + s['id']:
                 extra.append(('trabalhando: enter de novo traz', C['warning']))
             for text, attr in extra:
@@ -613,9 +660,9 @@ class Sidebar:
                 sel = self.focused and i == self.cur
                 age = ago(s['updatedAt'])
                 self.put(y, 2, '❯' if sel else '○', C['claude'] if sel else C['inactive'])
-                self.put(y, 4, fit(s.get('title') or s.get('prompt') or s['id'][:8], inner - len(age) - 3),
+                self.put(y, 4, fit(s.get('title') or s.get('prompt') or s['id'][:8], inner - len(age) - 5),
                          0 if sel else C['inactive'])
-                self.put(y, w - len(age) - 2, age, C['subtle'])
+                self.put(y, w - len(age) - 4, age, C['subtle'])
                 self.hits.append((y, y + 1, i))
                 y += 1
 
@@ -630,15 +677,20 @@ class Sidebar:
                 busy_s = s['status'] == 'busy'
                 fr = self.fresh(s['id'])
                 icon, color = (spin, C['claude']) if busy_s else ('✓', C['success'] | (curses.A_BOLD if fr == 'pulse' else 0)) if fr else ('●', C['success'])
+                if s.get('asking'):
+                    icon, color = '?', C['warning'] | (curses.A_BOLD if blink else 0)
                 folder = ' · ' + fit(os.path.basename(s['cwd']) or '/', max(6, inner // 3))
                 self.put(y, 2, '❯' if sel else icon, C['claude'] if sel else color)
-                title = fit(s.get('title') or s.get('prompt') or s['id'][:8], inner - len(age) - len(folder) - 3)
+                title = fit(s.get('title') or s.get('prompt') or s['id'][:8], inner - len(age) - len(folder) - 5)
                 self.put(y, 4, title, 0 if sel else C['inactive'])
                 self.put(y, 4 + len(title), folder, C['subtle'])
-                self.put(y, w - len(age) - 2, age, C['subtle'])
+                self.put(y, w - len(age) - 4, age, C['subtle'])
+                self.xbtn(y, w, s)
                 extra = ''
+                if s.get('asking'):
+                    extra = s['asking']
                 if self.armed == s['id']:
-                    extra = 'x de novo fecha'
+                    extra = '× de novo fecha'
                 elif self.armed == 'move:' + s['id']:
                     extra = 'trabalhando: enter de novo traz'
                 if extra:
@@ -650,7 +702,7 @@ class Sidebar:
         if self.msg and time.time() - self.msg_at < 5:
             self.put(h - 3, 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
         if self.help:
-            self.put(h - 2, 2, fit('↵ abrir  n nova  x fechar  j/k', inner), C['subtle'])
+            self.put(h - 2, 2, fit('↵ abrir  n nova  x/× fechar  j/k', inner), C['subtle'])
             self.put(h - 1, 2, fit('alt ←→ trocar ↓ esperando ↑ volta', inner), C['subtle'])
         else:
             self.put(h - 1, 2, '? atalhos', C['subtle'])
@@ -713,19 +765,37 @@ class Sidebar:
             self.say('✗ ' + str(e)[:80])
         self.refresh_data()
 
-    def close(self):
-        s = self.items[self.cur] if 0 <= self.cur < len(self.items) else None
+    def closable(self, s):
+        return (s['status'] != 'closed' and not s.get('isSelf')
+                and not any(p['isHost'] for p in s['peers']) and bool(s['tmux'] or s['pid']))
+
+    def xbtn(self, y, w, s):
+        """O × de fechar no fim da linha do título; vermelho quando já armado."""
+        if not self.closable(s):
+            return
+        armed = self.armed == s['id']
+        self.put(y, w - 2, '×', C['error'] | curses.A_BOLD if armed else C['subtle'])
+        self.xhits.append((y, w - 3, w, lambda: self.close(s)))
+
+    def close(self, s=None):
+        if s is None:
+            s = self.items[self.cur] if 0 <= self.cur < len(self.items) else None
         if not s or s.get('isSelf'):
             return self.say('esta é a sessão em que você está')
-        if not s['tmux']:
-            return self.say('só fecho sessões do tmux')
         if any(p['isHost'] for p in s['peers']):
             return self.say('ela segura uma janela: /exit lá')
         if self.armed != s['id']:
             self.armed = s['id']
             return
-        tmux('kill-session', '-t', '=' + s['tmux'])
         self.armed = ''
+        if s['tmux']:
+            tmux('kill-session', '-t', '=' + s['tmux'])
+        else:
+            # terminal comum: encerra o claude de lá; o terminal volta ao shell
+            comm = subprocess.run(['ps', '-o', 'comm=', '-p', str(s['pid'])], capture_output=True, text=True).stdout.strip()
+            if comm != 'claude':
+                return self.say('o processo já não existe')
+            os.kill(s['pid'], 15)
         self.say('✓ fechada')
         self.refresh_data()
 
@@ -749,10 +819,14 @@ class Sidebar:
                 continue
             if k == curses.KEY_MOUSE:
                 try:
-                    _, _, my, _, bstate = curses.getmouse()
+                    _, mx, my, _, bstate = curses.getmouse()
                 except curses.error:
                     continue
                 if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    xb = next((fn for yy, x0, x1, fn in self.xhits if yy == my and x0 <= mx < x1), None)
+                    if xb:
+                        xb()
+                        continue
                     act = next((fn for top, bottom, fn in self.acts if top <= my < bottom), None)
                     if act:
                         act()

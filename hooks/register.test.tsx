@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-const base = { name: '', prompt: '', cwd: '/home/x/projetos/app', updatedAt: 1, tmux: '', tty: '', isSelf: false, copies: 1, startedAt: 1, isEmpty: false, peers: [] as unknown[] }
+const base = { name: '', prompt: '', asking: '', cwd: '/home/x/projetos/app', updatedAt: 1, tmux: '', tty: '', isSelf: false, copies: 1, startedAt: 1, isEmpty: false, peers: [] as unknown[] }
 const FAKE = [
   { ...base, id: 'me', pid: 12, title: 'Esta janela', status: 'busy', tmux: 'cc-9', isSelf: true },
   { ...base, id: 'a1', pid: 10, title: 'Revisar o fluxo de login', prompt: 'vamos voltar ao fluxo', status: 'idle', tty: 'pts/1' },
@@ -347,5 +347,50 @@ test('com a barra do tmux o toast fica com ela', async ($, on) => {
   await ui.press({ key: 'key-r' })
   await ui.press({ key: 'key-r' })
   expect(toasts.some(t => t.includes('terminou'))).toBe(false)
+  await ui.unmount()
+})
+
+test('esta sessão passa a pedir permissão: grava a marca e avisa o sistema; ao responder, apaga', async ($, on) => {
+  const calls: string[][] = []
+  engine(on, calls)
+  on('session.state', (_: unknown, e: { status: 'busy' | 'idle' | 'waiting' }) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await $.session.state({ status: 'busy' })
+  const asks = calls.filter(a => a[0] === 'python3' && a[3]?.includes('asking') && a[3]?.includes('notify-send'))
+  expect(asks.map(a => a[5])).toEqual(['permission prompt', ''])
+  expect(asks[0]?.[4]).toBe('me')
+})
+
+test('× numa sessão do tmux: o primeiro clique arma, o segundo fecha', async ($, on) => {
+  const calls: string[][] = []
+  const ui = await mount($, on, calls)
+  await ui.press({ key: 'x-b2' })
+  expect(tmux(calls, 'kill-session')).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /× de novo encerra/ })).toBeTruthy()
+  await ui.press({ key: 'x-b2' })
+  expect(tmux(calls, 'kill-session')?.[3]).toBe('=cc-1')
+  await ui.unmount()
+})
+
+test('× numa sessão de terminal comum encerra o claude de lá; a desta janela não tem ×', async ($, on) => {
+  const calls: string[][] = []
+  const ui = await mount($, on, calls)
+  expect(await ui.find({ key: 'x-me' })).toBeFalsy()
+  await ui.press({ key: 'x-a1' })
+  await ui.press({ key: 'x-a1' })
+  expect(killed(calls)).toBe(true)
+  await ui.unmount()
+})
+
+test('outra sessão começa a pedir algo: toast e "?" no cartão', async ($, on) => {
+  toasts.length = 0
+  const snap = (ask: string) => ({ inTmux: false, selfPid: 12, selfTmux: '', hasSidebar: false,
+    list: FAKE.map(x => (x.id === 'b2' ? { ...x, status: 'idle', asking: ask } : { ...x, asking: '' })) })
+  const ui = await mount($, on, [], { scans: [snap(''), snap(''), snap('permission prompt')] })
+  await ui.press({ key: 'key-r' })
+  await ui.press({ key: 'key-r' })
+  expect(toasts.some(t => t.includes('Revisão está pedindo permissão'))).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /pedindo permissão/ })).toBeTruthy()
   await ui.unmount()
 })

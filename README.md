@@ -20,7 +20,15 @@ nem deixar outra cópia aberta.
   não pular quando uma começa ou termina de trabalhar.
 - Quando uma sessão que ninguém está vendo termina de trabalhar, aparece um
   aviso embaixo da tela e um `✓` piscando na barra até você passar por ela.
-- `alt+↓` vai para a sessão que terminou há mais tempo e você ainda não viu;
+- Quando uma sessão pede algo (permissão, uma resposta), ela ganha um `?`
+  piscando na barra, as outras janelas avisam, e sai uma notificação do
+  sistema se você não estiver olhando para ela. A notificação vai pelo seu
+  terminal (iTerm2, WezTerm, kitty, Ghostty), então chega até por ssh; sem um
+  desses, usa a notificação do desktop (`notify-send` ou a do macOS).
+- `×` ao lado de cada sessão fecha ela (clique duas vezes). Não aparece na
+  sessão em que você está nem na que segura uma janela aberta.
+- `alt+↓` vai primeiro para a sessão que está pedindo algo, depois para a que
+  terminou há mais tempo e você ainda não viu;
   apertando de novo, para a seguinte. `alt+↑` volta para onde você estava.
 - `cs @máquina` entra nas sessões de outra máquina pelo ssh (Tailscale, por
   exemplo), direto na última que você usou lá. As sessões continuam rodando lá

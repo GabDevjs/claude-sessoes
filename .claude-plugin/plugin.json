@@ -1,1 +1,1 @@
-{ "name": "sessoes-hub", "version": "0.16.0", "description": "Painel de sessões do Claude Code que ficam vivas em segundo plano (tmux), no estilo do servidor do opencode", "types": "./types/index.d.ts" }
+{ "name": "sessoes-hub", "version": "0.17.0", "description": "Painel de sessões do Claude Code que ficam vivas em segundo plano (tmux), no estilo do servidor do opencode", "types": "./types/index.d.ts" }

@@ -112,11 +112,15 @@ for f in glob.glob(os.path.join(H, 'sessions', '*.json')):
     try: tty = os.readlink('/proc/%d/fd/0' % pid).replace('/dev/', '')
     except Exception: tty = ''
     me = pid in anc or sid == self_id
+    try:
+        ask = json.load(open(os.path.expanduser('~/.local/state/cs/asking/%s.json' % sid))).get('what', '')
+    except Exception:
+        ask = ''
     s = dict(id=sid, pid=pid, name=d.get('name', ''), title='', prompt='', cwd=cwd,
         status='busy' if d.get('status') == 'busy' else 'idle',
         updatedAt=d.get('updatedAt') or d.get('startedAt') or 0,
         tmux=(d.get('tmux') or '').split(':')[0], tty=tty, isSelf=me, copies=1,
-        startedAt=d.get('startedAt') or 0)
+        startedAt=d.get('startedAt') or 0, asking=ask)
     peers.setdefault(sid, []).append(dict(pid=pid, tmux=s['tmux'], tty=tty, startedAt=s['startedAt'], isMe=pid in anc, isHost=pid in hosts,
         status=s['status'], attached=bool(s['tmux']) and att.get(s['tmux'], True)))
     old = by.get(sid)
@@ -183,6 +187,72 @@ function inCtx(dir: string) {
   return c === '' || dir === c || dir.startsWith(`${c}/`)
 }
 
+// Esta sessão passou a esperar você (ou deixou de esperar). Grava a marca que a
+// barra do tmux e as outras janelas leem e, se ninguém está olhando para ela
+// (no tmux: nenhuma tela dela com o terminal em foco), manda a notificação do
+// sistema. argv: id, o que espera ('' = parou de esperar), título.
+const ASK = String.raw`
+import json, os, re, sys, subprocess, time, shutil
+sid, what, title = sys.argv[1], sys.argv[2], sys.argv[3]
+d = os.path.expanduser('~/.local/state/cs/asking')
+os.makedirs(d, exist_ok=True)
+p = os.path.join(d, sid + '.json')
+if not what:
+    try: os.remove(p)
+    except OSError: pass
+    sys.exit(0)
+with open(p + '.tmp', 'w') as f:
+    json.dump(dict(what=what, at=int(time.time() * 1000)), f)
+os.replace(p + '.tmp', p)
+words = {'permission prompt': 'pedindo permissão', 'input needed': 'esperando sua resposta',
+         'dialog open': 'com uma pergunta aberta', 'goal proposal': 'propondo um objetivo',
+         'sandbox request': 'pedindo acesso'}
+pane = os.environ.get('TMUX_PANE')
+if pane and os.environ.get('TMUX'):
+    try:
+        sess = subprocess.run(['tmux', 'display-message', '-p', '-t', pane, '#S'], capture_output=True, text=True, timeout=3).stdout.strip()
+        flags = subprocess.run(['tmux', 'list-clients', '-t', '=' + sess, '-F', '#{client_flags}'], capture_output=True, text=True, timeout=3).stdout
+        if 'focused' in flags:
+            sys.exit(0)
+    except Exception:
+        pass
+body = '%s · %s' % (title or 'sessão', words.get(what, 'pedindo algo'))
+clean = ''.join(ch for ch in body if ch >= ' ')
+# 1) pelo terminal de cada tela do tmux: a sequência OSC 9 vira notificação do
+#    sistema onde você está sentado (iTerm2, WezTerm, kitty, Ghostty…), até por ssh
+sent = False
+OSC = re.compile(r'iTerm|WezTerm|kitty|ghostty|foot|rio|konsole|contour|Windows', re.I)
+try:
+    out = subprocess.run(['tmux', 'list-clients', '-F', '#{client_tty}\t#{client_termtype}'],
+                         capture_output=True, text=True, timeout=3).stdout
+    for line in out.splitlines():
+        tty, _, kind = line.partition('\t')
+        if tty and OSC.search(kind):
+            with open(tty, 'w') as f:
+                f.write('\033]9;Claude Code · %s\007' % clean)
+            sent = True
+except Exception:
+    pass
+# 2) sem terminal que entenda: a notificação do desktop desta máquina
+if not sent:
+    try:
+        if shutil.which('notify-send'):
+            subprocess.run(['notify-send', '-a', 'Claude Code', '-i', 'dialog-question', 'Claude Code', clean],
+                           timeout=5, capture_output=True)
+        elif shutil.which('osascript'):
+            subprocess.run(['osascript', '-e', 'display notification %s with title "Claude Code"' % json.dumps(clean)],
+                           timeout=5, capture_output=True)
+    except Exception:
+        pass
+`
+
+async function markAsking($: any, what: string) {
+  const id: string = await $.session.id()
+  const me = (await read($, sessions)).find(s => s.isSelf)
+  const title = oneLine(me?.title || me?.prompt || '').slice(0, 60)
+  await $.process.run(['python3', '-I', '-c', ASK, id, what, title], { timeoutMs: 10000 })
+}
+
 async function scan($: any, reap = false): Promise<Scan> {
   const selfId: string = await $.session.id()
   const r = await $.process.run(['python3', '-I', '-c', SCAN, selfId, reap ? 'reap' : '', ctxDir], { timeoutMs: 10000 })
@@ -192,6 +262,9 @@ async function scan($: any, reap = false): Promise<Scan> {
 
 // status de cada sessão no ciclo anterior, para avisar quando uma termina
 let prevStatus: Record<string, string> | null = null
+let prevAsking: Record<string, string> = {}
+// o que esta sessão espera agora ('' = nada)
+let myWait = ''
 
 async function refresh($: any) {
   try {
@@ -201,11 +274,15 @@ async function refresh($: any) {
     if (prevStatus && !got.hasSidebar) {
       for (const s of got.list) {
         const seen = s.peers.some(p => p.attached && p.tmux !== '')
-        if (prevStatus[s.id] === 'busy' && s.status === 'idle' && !s.isSelf && !seen)
-          $.ui.toast(`✓ ${fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), 50)} terminou · /sessoes para ir`)
+        const name = fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), 50)
+        if (s.asking && !prevAsking[s.id] && !s.isSelf && s.id in prevStatus)
+          $.ui.toast(`? ${name} está ${askWord(s.asking)} · /sessoes para ir`)
+        else if (prevStatus[s.id] === 'busy' && s.status === 'idle' && !s.isSelf && !seen && !s.asking)
+          $.ui.toast(`✓ ${name} terminou · /sessoes para ir`)
       }
     }
     prevStatus = Object.fromEntries(got.list.map(s => [s.id, s.status]))
+    prevAsking = Object.fromEntries(got.list.map(s => [s.id, s.asking]))
     const order = { busy: 0, idle: 1, closed: 2 }
     got.list.sort(
       (a, b) =>
@@ -326,6 +403,17 @@ function ago(ms: number, now: number) {
   return `${Math.floor(s / 86400)}d`
 }
 
+const ASK_WORDS: Record<string, string> = {
+  'permission prompt': 'pedindo permissão',
+  'input needed': 'esperando sua resposta',
+  'dialog open': 'com uma pergunta aberta',
+  'goal proposal': 'propondo um objetivo',
+  'sandbox request': 'pedindo acesso',
+}
+function askWord(what: string) {
+  return ASK_WORDS[what] ?? 'pedindo algo'
+}
+
 function home(p: string) {
   return p.replace(/^\/home\/[^/]+/, '~')
 }
@@ -347,6 +435,7 @@ export const register: Register = on => {
     cwd = e.cwd
     ctxDir = e.cwd
     prevStatus = null
+    prevAsking = {}
     await $.command.register({ name: 'sessoes', description: 'Painel com todas as sessões do Claude Code da máquina' })
     void installBin($)
     // com a barra lateral do tmux (cs), o painel de dentro do Claude não abre
@@ -355,6 +444,16 @@ export const register: Register = on => {
     $.clock.every(4000, () => refresh($))
     $.clock.every(140, () => spin($))
     $.clock.after(2500, () => guard($))
+    return next(e)
+  })
+
+  on('session.state', async ($, e, next) => {
+    const what = e.status === 'waiting' ? (e.waitingFor ?? 'input needed') : ''
+    if (what !== myWait) {
+      myWait = what
+      // em ordem: "pediu" e "respondeu" em seguida não podem deixar a marca para trás
+      await markAsking($, what)
+    }
     return next(e)
   })
 
@@ -488,17 +587,25 @@ export const register: Register = on => {
       if (!(await hasTmux($))) throw new Error('instale o tmux: sudo apt install tmux')
       await enter(await spawn(cwd, []))
     })
-    const kill = async () => {
-      if (!cur || cur.isSelf) return say('não encerro a sessão desta janela')
-      if (!cur.tmux) return say('só encerro daqui sessões em segundo plano')
-      if (cur.peers.some(p => p.isHost)) return say('essa sessão segura uma janela aberta; feche ela lá com /exit')
-      if (armedId !== cur.id) return update($, armed, () => cur.id)
-      const name = cur.tmux
+    const killOf = (s: Sess | undefined) => async () => {
+      if (!s || s.isSelf) return say('não encerro a sessão desta janela')
+      if (s.status === 'closed') return
+      if (s.peers.some(p => p.isHost)) return say('essa sessão segura uma janela aberta; feche ela lá com /exit')
+      if (armedId !== s.id) return Promise.all([update($, armed, () => s.id), update($, picked, () => s.id)])
       return act(async () => {
-        await $.process.run(['tmux', 'kill-session', '-t', name])
-        await say(`✓ ${name} encerrada`)
+        if (s.tmux) {
+          await $.process.run(['tmux', 'kill-session', '-t', `=${s.tmux}`])
+        } else {
+          // terminal comum: encerra o claude de lá; o terminal volta ao shell
+          const ps = await $.process.run(['ps', '-o', 'comm=', '-p', String(s.pid)])
+          if (ps.stdout.trim() !== 'claude') throw new Error('o processo já não existe')
+          await $.process.run(['kill', '-TERM', String(s.pid)])
+        }
+        await say(`✓ ${fit(oneLine(s.title || s.id.slice(0, 8)), 40)} encerrada`)
       })()
     }
+    const kill = () => killOf(cur)()
+    const canKill = (s: Sess) => !s.isSelf && s.status !== 'closed' && !s.peers.some(p => p.isHost)
     const move = (d: number) => () => {
       const nxt = all[Math.max(0, Math.min(all.length - 1, idx + d))]
       return Promise.all([update($, picked, () => nxt?.id ?? ''), update($, armed, () => '')])
@@ -506,8 +613,11 @@ export const register: Register = on => {
 
     // ── peças ────────────────────────────────────────────────────────────
     const spinner = SPIN[tick % SPIN.length]
+    const blink = tick % 6 < 3
     const look = (s: Sess) =>
-      s.status === 'busy'
+      s.asking !== '' && !s.isSelf
+        ? { icon: '?', color: 'warning', word: askWord(s.asking) }
+        : s.status === 'busy'
         ? { icon: spinner, color: 'claude', word: 'trabalhando' }
         : s.status === 'idle'
           ? { icon: '●', color: s.isSelf ? 'claude' : 'success', word: s.isSelf ? 'aqui' : 'esperando' }
@@ -538,7 +648,7 @@ export const register: Register = on => {
       const marked = focused && s.id === cur?.id
       const age = ago(s.updatedAt, now)
       const room = inner - age.length - 3
-      const title = fit(oneLine(s.title || s.name || s.id.slice(0, 8)), room)
+      const title = fit(oneLine(s.title || s.name || s.id.slice(0, 8)), room - 2)
       const meta = [l.word, where(s), home(s.cwd).split('/').slice(-2).join('/')].filter(Boolean).join(' · ')
       return (
         <Box
@@ -552,12 +662,23 @@ export const register: Register = on => {
         >
           <Box justifyContent="space-between">
             <Button key={`card-${s.id}`} onPress={go(s)} plain>
-              <Text color={marked ? 'claude' : l.color}>{marked ? '❯' : l.icon} </Text>
+              <Text color={marked ? 'claude' : l.color} bold={l.icon === '?' && blink}>
+                {marked ? '❯' : l.icon}{' '}
+              </Text>
               <Text bold={s.isSelf || marked} color={s.isSelf || marked ? 'text' : undefined}>
                 {title}
               </Text>
             </Button>
-            <Text color="subtle">{age}</Text>
+            <Box columnGap={1}>
+              <Text color="subtle">{age}</Text>
+              {canKill(s) && (
+                <Button key={`x-${s.id}`} onPress={killOf(s)} plain>
+                  <Text color={armedId === s.id ? 'error' : 'subtle'} bold={armedId === s.id}>
+                    ×
+                  </Text>
+                </Button>
+              )}
+            </Box>
           </Box>
           <Button key={`meta-${s.id}`} onPress={go(s)} plain>
             <Text color="subtle">{'  '}</Text>
@@ -586,7 +707,7 @@ export const register: Register = on => {
           {armedId === `move:${s.id}` && (
             <Text color="warning">{'  '}trabalhando: clique de novo para trazer</Text>
           )}
-          {armedId === s.id && <Text color="error">{'  '}x de novo encerra</Text>}
+          {armedId === s.id && <Text color="error">{'  '}× de novo encerra</Text>}
         </Box>
       )
     }
@@ -596,7 +717,7 @@ export const register: Register = on => {
       const l = look(s)
       const age = ago(s.updatedAt, now)
       const dir = s.status === 'closed' ? '' : ` · ${fit(home(s.cwd).split('/').pop() || '/', Math.max(6, Math.floor(inner / 3)))}`
-      const title = fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), width - age.length - 7 - dir.length)
+      const title = fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), width - age.length - 9 - dir.length)
       return (
         <Box key={`row-${s.id}`} justifyContent="space-between" width={width - 2} marginX={1} paddingX={1}>
           <Button key={`row-${s.id}`} onPress={go(s)} plain>
@@ -604,7 +725,16 @@ export const register: Register = on => {
             <Text color={marked ? 'text' : 'inactive'}>{title}</Text>
             {dir !== '' && <Text color="subtle">{dir}</Text>}
           </Button>
-          <Text color="subtle">{age}</Text>
+          <Box columnGap={1}>
+            <Text color="subtle">{age}</Text>
+            {canKill(s) && (
+              <Button key={`x-${s.id}`} onPress={killOf(s)} plain>
+                <Text color={armedId === s.id ? 'error' : 'subtle'} bold={armedId === s.id}>
+                  ×
+                </Text>
+              </Button>
+            )}
+          </Box>
         </Box>
       )
     }

@@ -18,6 +18,8 @@ export type Sess = {
   startedAt: number
   /** sem nenhuma mensagem ainda */
   isEmpty: boolean
+  /** o que ela está esperando de você ('' = nada): permission prompt, input needed… */
+  asking: string
   /** cada processo vivo dessa sessão; isMe = o desta janela */
   peers: Peer[]
 }
