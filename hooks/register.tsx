@@ -23,11 +23,15 @@ const last = atom({ plugin: 'sessoes-hub', key: 'last' } as const, '', { shape: 
 // fim de cada histórico em ~/.claude/projects (título e última mensagem).
 // argv[1] = id da sessão desta janela. A janela também é reconhecida pela
 // cadeia de processos: qualquer ancestral do scanner é "esta janela".
+// argv[3] = pasta em que o Claude abriu: as recentes são só dela (e subpastas).
 const SCAN = String.raw`
 import json, os, glob, re, sys, subprocess, time
 H = os.path.expanduser('~/.claude')
 self_id = sys.argv[1] if len(sys.argv) > 1 else ''
 reap = len(sys.argv) > 2 and sys.argv[2] == 'reap'
+ctx = (sys.argv[3] if len(sys.argv) > 3 else '').rstrip('/') or '/'
+def in_ctx(c):
+    return ctx == '/' or c == ctx or c.startswith(ctx + '/')
 EMPTY_MS = 10 * 60 * 1000
 now_ms = int(time.time() * 1000)
 att = {}
@@ -141,17 +145,21 @@ for s in out:
     keep.append(s)
 out = keep
 n = 0
-for p in sorted(glob.glob(os.path.join(H, 'projects', '*', '*.jsonl')), key=os.path.getmtime, reverse=True):
+# a pasta do projeto é o cwd com tudo que não é letra ou número trocado por '-':
+# o prefixo dela já separa as candidatas; o cwd gravado no histórico confirma
+enc = re.sub(r'[^A-Za-z0-9]', '-', ctx) if ctx != '/' else ''
+for p in sorted(glob.glob(os.path.join(H, 'projects', enc + '*', '*.jsonl')), key=os.path.getmtime, reverse=True):
     sid = os.path.basename(p)[:-6]
     if sid in by or os.path.getsize(p) < 2000: continue
-    title, prompt = tail_meta(p)
-    if not title and not prompt: continue
     cwd = ''
     with open(p, 'rb') as f:
         for raw in f.read(200000).splitlines():
             m = re.search(rb'"cwd":"([^"]+)"', raw)
             if m:
                 cwd = m.group(1).decode(); break
+    if not in_ctx(cwd): continue
+    title, prompt = tail_meta(p)
+    if not title and not prompt: continue
     out.append(dict(id=sid, pid=0, name='', title=title, prompt=prompt, cwd=cwd, status='closed',
         updatedAt=int(os.path.getmtime(p) * 1000), tmux='', tty='', isSelf=False, copies=0, startedAt=0, isEmpty=False, peers=[]))
     n += 1
@@ -167,9 +175,17 @@ print(json.dumps(dict(inTmux=bool(os.environ.get('TMUX')), selfPid=self_pid, sel
     hasSidebar=has_sidebar, list=out)))
 `
 
+// pasta em que esta janela abriu o Claude (session.start); define as recentes
+let ctxDir = ''
+
+function inCtx(dir: string) {
+  const c = ctxDir.replace(/\/+$/, '')
+  return c === '' || dir === c || dir.startsWith(`${c}/`)
+}
+
 async function scan($: any, reap = false): Promise<Scan> {
   const selfId: string = await $.session.id()
-  const r = await $.process.run(['python3', '-I', '-c', SCAN, selfId, reap ? 'reap' : ''], { timeoutMs: 10000 })
+  const r = await $.process.run(['python3', '-I', '-c', SCAN, selfId, reap ? 'reap' : '', ctxDir], { timeoutMs: 10000 })
   if (r.exitCode !== 0) throw new Error(r.stderr.slice(-200))
   return JSON.parse(r.stdout)
 }
@@ -316,6 +332,7 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     cwd = e.cwd
+    ctxDir = e.cwd
     await $.command.register({ name: 'sessoes', description: 'Painel com todas as sessões do Claude Code da máquina' })
     void installBin($)
     // com a barra lateral do tmux (cs), o painel de dentro do Claude não abre
@@ -346,9 +363,12 @@ export const register: Register = on => {
     const width = Math.max(24, (e.props?.bodyColumns ?? 48) - 2)
     const inner = width - 4
 
+    // nesta pasta (cards) primeiro; as de outras pastas numa linha cada
     const live = list.filter(s => s.status !== 'closed')
+    const here = live.filter(s => s.isSelf || inCtx(s.cwd))
+    const away = live.filter(s => !here.includes(s))
     const closed = list.filter(s => s.status === 'closed')
-    const all = [...live, ...closed]
+    const all = [...here, ...closed, ...away]
     const pickedId = await read($, picked)
     const cur = all.find(s => s.id === pickedId) ?? all.find(s => !s.isSelf) ?? all[0]
     const idx = cur ? all.indexOf(cur) : -1
@@ -538,13 +558,16 @@ export const register: Register = on => {
 
     const Row = (s: Sess) => {
       const marked = focused && s.id === cur?.id
+      const l = look(s)
       const age = ago(s.updatedAt, now)
-      const title = fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), width - age.length - 7)
+      const dir = s.status === 'closed' ? '' : ` · ${fit(home(s.cwd).split('/').pop() || '/', Math.max(6, Math.floor(inner / 3)))}`
+      const title = fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), width - age.length - 7 - dir.length)
       return (
         <Box key={`row-${s.id}`} justifyContent="space-between" width={width - 2} marginX={1} paddingX={1}>
           <Button key={`row-${s.id}`} onPress={go(s)} plain>
-            <Text color={marked ? 'claude' : 'inactive'}>{marked ? '❯ ' : '○ '}</Text>
+            <Text color={marked ? 'claude' : s.status === 'closed' ? 'inactive' : l.color}>{marked ? '❯' : l.icon} </Text>
             <Text color={marked ? 'text' : 'inactive'}>{title}</Text>
+            {dir !== '' && <Text color="subtle">{dir}</Text>}
           </Button>
           <Text color="subtle">{age}</Text>
         </Box>
@@ -586,15 +609,18 @@ export const register: Register = on => {
         )}
 
         <Box marginTop={1} />
-        {live.length === 0 && (
+        {here.length === 0 && (
           <Box paddingX={2}>
-            <Text color="inactive">nenhuma sessão aberta</Text>
+            <Text color="inactive">nenhuma sessão aberta em {fit(home(ctxDir), width - 28)}</Text>
           </Box>
         )}
-        {live.map(Card)}
+        {here.map(Card)}
 
-        {closed.length > 0 && Section('recentes')}
+        {closed.length > 0 && Section(`recentes · ${home(ctxDir).split('/').pop() || '/'}`)}
         {closed.map(Row)}
+
+        {away.length > 0 && Section('outras pastas')}
+        {away.map(Row)}
 
         {(isError || (focused && lastMsg !== '')) && (
           <Box paddingX={2} marginTop={1}>

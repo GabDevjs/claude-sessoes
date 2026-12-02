@@ -140,7 +140,34 @@ def meta(path):
     return v
 
 
-def scan():
+_cwd_cache = {}
+
+
+def first_cwd(path):
+    hit = _cwd_cache.get(path)
+    if hit is not None:
+        return hit
+    cwd = ''
+    try:
+        with open(path, 'rb') as f:
+            for raw in f.read(200000).splitlines():
+                m = re.search(rb'"cwd":"([^"]+)"', raw)
+                if m:
+                    cwd = m.group(1).decode()
+                    break
+    except Exception:
+        pass
+    _cwd_cache[path] = cwd
+    return cwd
+
+
+def in_ctx(cwd, ctx):
+    return ctx in ('', '/') or cwd == ctx or cwd.startswith(ctx + '/')
+
+
+def scan(ctx=''):
+    """ctx = pasta em que o Claude desta sessão abriu: as recentes são só dela."""
+    ctx = ctx.rstrip('/')
     hosts = set()
     att = {}
     r = tmux('list-clients', '-F', '#{client_pid}')
@@ -186,20 +213,19 @@ def scan():
         s['title'], s['prompt'] = meta(jsonl_for(s['cwd'], s['id']))
         s['peers'] = peers.get(s['id'], [])
     n = 0
-    for p in sorted(glob.glob(os.path.join(H, 'projects', '*', '*.jsonl')), key=os.path.getmtime, reverse=True):
+    # a pasta do projeto é o cwd com tudo que não é letra ou número trocado por '-':
+    # o prefixo já separa as candidatas; o cwd gravado no histórico confirma
+    enc = re.sub(r'[^A-Za-z0-9]', '-', ctx) if ctx else ''
+    for p in sorted(glob.glob(os.path.join(H, 'projects', enc + '*', '*.jsonl')), key=os.path.getmtime, reverse=True):
         sid = os.path.basename(p)[:-6]
         if sid in by or os.path.getsize(p) < 2000:
+            continue
+        cwd = first_cwd(p)
+        if not in_ctx(cwd, ctx):
             continue
         title, prompt = meta(p)
         if not title and not prompt:
             continue
-        cwd = ''
-        with open(p, 'rb') as f:
-            for raw in f.read(200000).splitlines():
-                m = re.search(rb'"cwd":"([^"]+)"', raw)
-                if m:
-                    cwd = m.group(1).decode()
-                    break
         out.append(dict(id=sid, pid=0, cwd=cwd, status='closed', updatedAt=int(os.path.getmtime(p) * 1000),
                         tmux='', tty='', copies=0, title=title, prompt=prompt, peers=[]))
         n += 1
@@ -299,6 +325,20 @@ class Sidebar:
         self.acts = []  # (topo, base, ação) das linhas clicáveis que não são sessões
         self.focused = False
         self.last_scan = 0.0
+        self.ctx = ''  # pasta em que o Claude desta sessão abriu
+
+    def context(self):
+        # a sessão desta janela no registro diz a pasta; antes de ela aparecer,
+        # vale a pasta do painel do Claude
+        mine = next((s for s in self.items if s.get('isSelf') and s['cwd']), None)
+        if mine:
+            return mine['cwd']
+        claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
+        if claude:
+            path = tmux('display-message', '-p', '-t', claude, '#{pane_current_path}').stdout.strip()
+            if path:
+                return path
+        return os.getcwd()
 
     def say(self, m):
         self.msg, self.msg_at = m, time.time()
@@ -312,22 +352,31 @@ class Sidebar:
                 pass
 
     def refresh_data(self):
+        if not self.ctx:
+            self.ctx = self.context()
         try:
-            got = scan()
+            got = scan(self.ctx)
         except Exception as e:  # noqa
             self.say('✗ ' + str(e)[:60])
             return
         order = {'busy': 0, 'idle': 1, 'closed': 2}
+        moved = False
         for s in got:
             s['isSelf'] = s['tmux'] == self.here and s['status'] != 'closed'
-        got.sort(key=lambda s: (not s['isSelf'], order[s['status']], -s['updatedAt']))
+            if s['isSelf'] and s['cwd'] and s['cwd'] != self.ctx:
+                self.ctx = s['cwd']  # o registro chegou: a pasta certa é a dele
+                moved = True
+        for s in got:
+            # grupo: 0 vivas nesta pasta, 1 recentes, 2 vivas de outras pastas
+            s['group'] = 1 if s['status'] == 'closed' else (0 if s['isSelf'] or in_ctx(s['cwd'], self.ctx) else 2)
+        got.sort(key=lambda s: (not s['isSelf'], s['group'], order[s['status']], -s['updatedAt']))
         keep = self.items[self.cur]['id'] if 0 <= self.cur < len(self.items) else None
         self.items = got
         ids = [s['id'] for s in got]
         if keep in ids:
             self.cur = ids.index(keep)
         self.cur = min(self.cur, max(0, len(got) - 1))
-        self.last_scan = time.time()
+        self.last_scan = 0.0 if moved else time.time()  # pasta mudou: recentes dela já no próximo ciclo
         # o Claude desta sessão saiu: a barra encerra a sessão junto
         claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
         panes = tmux('list-panes', '-a', '-F', '#{pane_id}')
@@ -342,6 +391,8 @@ class Sidebar:
         inner = w - 4
         spin = SPIN[int(time.time() / 0.14) % len(SPIN)]
         live = [s for s in self.items if s['status'] != 'closed']
+        here = [s for s in live if s.get('group') == 0]
+        away = [s for s in live if s.get('group') == 2]
         closed = [s for s in self.items if s['status'] == 'closed']
         busy = sum(1 for s in live if s['status'] == 'busy')
         self.hits = []
@@ -368,7 +419,10 @@ class Sidebar:
             y += 1
         y += 1
 
-        for s in live:
+        if not here:
+            self.put(y, 2, fit('nada aberto em ' + self.ctx.replace(os.path.expanduser('~'), '~'), inner), C['inactive'])
+            y += 2
+        for s in here:
             i = self.items.index(s)
             sel = self.focused and i == self.cur
             if s['status'] == 'busy':
@@ -414,7 +468,7 @@ class Sidebar:
             y += 1
 
         if closed:
-            self.put(y, 2, 'recentes', C['subtle'])
+            self.put(y, 2, fit('recentes · ' + (os.path.basename(self.ctx) or '/'), inner), C['subtle'])
             y += 1
             for s in closed:
                 i = self.items.index(s)
@@ -425,6 +479,33 @@ class Sidebar:
                          0 if sel else C['inactive'])
                 self.put(y, w - len(age) - 2, age, C['subtle'])
                 self.hits.append((y, y + 1, i))
+                y += 1
+
+        if away:
+            y += 1 if closed else 0
+            self.put(y, 2, 'outras pastas', C['subtle'])
+            y += 1
+            for s in away:
+                i = self.items.index(s)
+                sel = self.focused and i == self.cur
+                age = ago(s['updatedAt'])
+                busy_s = s['status'] == 'busy'
+                icon, color = (spin, C['claude']) if busy_s else ('●', C['success'])
+                folder = ' · ' + fit(os.path.basename(s['cwd']) or '/', max(6, inner // 3))
+                self.put(y, 2, '❯' if sel else icon, C['claude'] if sel else color)
+                title = fit(s.get('title') or s.get('prompt') or s['id'][:8], inner - len(age) - len(folder) - 3)
+                self.put(y, 4, title, 0 if sel else C['inactive'])
+                self.put(y, 4 + len(title), folder, C['subtle'])
+                self.put(y, w - len(age) - 2, age, C['subtle'])
+                extra = ''
+                if self.armed == s['id']:
+                    extra = 'x de novo fecha'
+                elif self.armed == 'move:' + s['id']:
+                    extra = 'trabalhando: enter de novo traz'
+                if extra:
+                    y += 1
+                    self.put(y, 4, fit(extra, inner - 2), C['warning'])
+                self.hits.append((y - (1 if extra else 0), y + 1, i))
                 y += 1
 
         if self.msg and time.time() - self.msg_at < 5:
@@ -472,7 +553,7 @@ class Sidebar:
         claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
         here = tmux('display-message', '-p', '-t', claude, '#{pane_current_path}').stdout.strip() if claude else ''
         seen, out = set(), []
-        for f in [here] + [s['cwd'] for s in self.items] + [os.path.expanduser('~')]:
+        for f in [self.ctx, here] + [s['cwd'] for s in self.items] + [os.path.expanduser('~')]:
             if f and f not in seen and os.path.isdir(f):
                 seen.add(f)
                 out.append(f)

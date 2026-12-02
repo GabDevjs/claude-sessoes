@@ -3,8 +3,19 @@
 # (~/.local/share/cs/sidebar.py) e o Claude à direita. Trocar de sessão pela
 # barra troca a tela inteira, sem cobrir janela.
 # Uso igual ao do claude: cs, cs --continue, cs --resume <id>…
+# Serve de `alias claude=cs`: subcomandos, -p e saída sem terminal vão direto ao claude.
 SB="$HOME/.local/share/cs/sidebar.py"
 command -v tmux >/dev/null 2>&1 && [ -f "$SB" ] || exec claude "$@"
+[ -t 0 ] && [ -t 1 ] || exec claude "$@"
+case "$1" in
+  mcp|plugin|plugins|config|update|upgrade|doctor|install|setup-token|agents|auth|login|logout|migrate-installer|api-key|remote-control)
+    exec claude "$@" ;;
+esac
+for a in "$@"; do
+  case "$a" in
+    -p|--print|-v|--version|-h|--help) exec claude "$@" ;;
+  esac
+done
 name=$(python3 -I "$SB" new "$PWD" "$@") || exec claude "$@"
 if [ -n "$TMUX" ]; then
   exec tmux switch-client -t "=$name"

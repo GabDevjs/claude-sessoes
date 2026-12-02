@@ -149,10 +149,10 @@ test('o scanner roda com a faxina das vazias só no ciclo de atualização', asy
   const calls: string[][] = []
   const ui = await mount($, on, calls)
   const scans = calls.filter(a => a[0] === 'python3')
-  expect(scans.some(a => a.at(-1) === 'reap')).toBe(true)
+  expect(scans.some(a => a[5] === 'reap')).toBe(true)
   await ui.press({ key: 'row-c3' })
   const fresh = calls.filter(a => a[0] === 'python3').slice(scans.length)
-  expect(fresh[0]?.at(-1)).toBe('')
+  expect(fresh[0]?.[5]).toBe('')
   await ui.unmount()
 })
 
@@ -310,4 +310,19 @@ test('na abertura instala a barra e o cs que vêm no mod e avisa', async ($, on)
   for (let i = 0; i < 50 && !toasts.length; i++) await Promise.resolve()
   expect(calls.some(a => a[0] === 'python3' && a[2] === '/mod/bin/install.py')).toBe(true)
   expect(toasts.some(t => t.includes('instalado: ~/.local/bin/cs'))).toBe(true)
+})
+
+test('contexto da pasta: recentes dela, sessões de outras pastas numa linha', async ($, on) => {
+  const calls: string[][] = []
+  const other = { ...base, id: 'd4', pid: 13, title: 'Outro projeto', cwd: '/home/x/kanban', status: 'idle' }
+  engine(on, calls, { scan: { inTmux: false, selfPid: 12, selfTmux: 'cc-9', hasSidebar: false, list: [...FAKE, other] } })
+  await $.session.start({ cwd: '/home/x/projetos', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const scanCall = calls.find(a => a[0] === 'python3' && a[2] === '-c')
+  expect(scanCall?.[6]).toBe('/home/x/projetos')
+  expect(await ui.find({ type: 'Text', text: /recentes · projetos/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /outras pastas/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: / · kanban/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Revisar o fluxo/ })).toBeTruthy()
+  await ui.unmount()
 })

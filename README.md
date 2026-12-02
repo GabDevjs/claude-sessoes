@@ -8,6 +8,9 @@ nem deixar outra cópia aberta.
 - Barra lateral com as sessões vivas (trabalhando, esperando você) e as
   recentes, que podem ser retomadas. Spinner nas que estão trabalhando e borda
   só na sessão em que você está.
+- A barra segue a pasta em que o Claude abriu: as sessões dessa pasta (e das
+  subpastas) aparecem em destaque, e as recentes são só dela. As sessões de
+  outras pastas ficam embaixo, uma por linha, em `outras pastas`.
 - `+ nova sessão`: escolha a pasta e a sessão nova abre nela.
 - Retomar uma conversa nunca cria uma segunda cópia. Abrir de novo uma conversa
   que já está aberta (`--continue`, `--resume`) leva você até ela.
@@ -40,7 +43,17 @@ que não seja deste mod é sobrescrito.
 ## Uso
 
 Abra o Claude com `cs` em vez de `claude` (aceita os mesmos argumentos:
-`cs --continue`, `cs --resume <id>`).
+`cs --continue`, `cs --resume <id>`). Aberto com `claude`, fora do tmux, o
+Claude mostra o painel do próprio mod, que ele só sabe encaixar à direita.
+
+Para `claude` já abrir no layout, ponha no `~/.zshrc` ou `~/.bashrc`:
+
+```
+alias claude=cs
+```
+
+Subcomandos (`claude plugin …`, `claude mcp …`), `-p`, `--version` e saída
+sem terminal passam direto para o `claude`.
 
 | Na barra | |
 | --- | --- |
