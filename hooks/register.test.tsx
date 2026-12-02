@@ -227,7 +227,20 @@ test('clicar na conversa que segura a janela não a encerra', async ($, on) => {
   await ui.press({ key: 'card-h1' })
   expect(killed(calls, '40')).toBe(false)
   expect(spawns(calls)).toHaveLength(0)
-  expect(await ui.find({ type: 'Text', text: /segura sua tela/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /janela pts\/4/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('× na conversa que segura a janela: tira a janela do tmux antes de encerrar', async ($, on) => {
+  const calls: string[][] = []
+  const ui = await mount($, on, calls, { scan: host() })
+  await ui.press({ key: 'x-h1' })
+  expect(killed(calls, '40')).toBe(false)
+  await ui.press({ key: 'x-h1' })
+  const detach = calls.findIndex(a => a[0] === 'tmux' && a[1] === 'detach-client' && a[3] === '/dev/pts/4')
+  const kill = calls.findIndex(a => a[0] === 'kill' && a.includes('40') && a.includes('-TERM'))
+  expect(detach).toBeGreaterThanOrEqual(0)
+  expect(kill).toBeGreaterThan(detach)
   await ui.unmount()
 })
 

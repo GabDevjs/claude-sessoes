@@ -1238,7 +1238,7 @@ class Sidebar:
                 if s.get('cardRoot') and s['cwd'].startswith(s['cardRoot']):
                     path = s['cwd'][len(s['cardRoot']):].strip('/')  # só o repo, sem repetir o card
             if not s['isSelf'] and any(p['isHost'] for p in s['peers']):
-                where = 'segura sua tela'
+                where = 'janela ' + next(p['tty'] for p in s['peers'] if p['isHost'])
             age = ago(s['updatedAt'])
             quiet = s['status'] == 'busy' and s.get('activeAt') and now * 1000 - s['activeAt'] >= QUIET_MS
             rows = []  # (texto, atributo) das linhas de baixo; ('⎇', segmentos) é a de PRs
@@ -1269,7 +1269,7 @@ class Sidebar:
             if s['copies'] > 1:
                 rows.append(('⚠ aberta %d× ao mesmo tempo' % s['copies'], C['warning']))
             if self.armed == s['id']:
-                rows.append(('× de novo fecha', C['error'] | curses.A_BOLD))
+                rows.append((self.arm_text(s), C['error'] | curses.A_BOLD))
             if self.armed == 'move:' + s['id']:
                 rows.append(('trabalhando: enter de novo traz', C['warning']))
             if ask:
@@ -1365,7 +1365,7 @@ class Sidebar:
                 elif s['status'] == 'busy' and s.get('doing'):
                     extra = s['doing']
                 if self.armed == s['id']:
-                    extra = '× de novo fecha'
+                    extra = self.arm_text(s)
                 elif self.armed == 'move:' + s['id']:
                     extra = 'trabalhando: enter de novo traz'
                 top = y
@@ -1522,8 +1522,15 @@ class Sidebar:
             card_popup(client[0], s['card'], s['cardRoot'])
 
     def closable(self, s):
-        return (s['status'] != 'closed' and not s.get('isSelf')
-                and not any(p['isHost'] for p in s['peers']) and bool(s['tmux'] or s['pid']))
+        return s['status'] != 'closed' and not s.get('isSelf') and bool(s['tmux'] or s['pid'])
+
+    def arm_text(self, s):
+        host = next((p for p in s['peers'] if p['isHost']), None)
+        if not host:
+            return '× de novo fecha'
+        mine = host['tty'] and any(c == '/dev/' + host['tty'] for c in tmux(
+            'list-clients', '-t', '=' + self.here, '-F', '#{client_tty}').stdout.split())
+        return '× de novo: %s → shell' % ('ESTA janela' if mine else host['tty'] or 'a janela')
 
     def xbtn(self, y, w, s):
         """O × de fechar no fim da linha do título; vermelho quando já armado."""
@@ -1538,12 +1545,29 @@ class Sidebar:
             s = self.items[self.cur] if 0 <= self.cur < len(self.items) else None
         if not s or s.get('isSelf'):
             return self.say('esta é a sessão em que você está')
-        if any(p['isHost'] for p in s['peers']):
-            return self.say('ela segura uma janela: /exit lá')
         if self.armed != s['id']:
             self.armed = s['id']
             return
         self.armed = ''
+        host = next((p for p in s['peers'] if p['isHost']), None)
+        if host:
+            # um claude comum que abriu o tmux dentro dele: a janela sai do tmux
+            # (detach) e volta para ele; aí ele é encerrado e a janela cai no shell
+            if not is_claude(host['pid']):
+                return self.say('o processo já não existe')
+            if host['tty']:
+                tmux('detach-client', '-t', '/dev/' + host['tty'])
+                time.sleep(0.4)
+            os.kill(host['pid'], 15)
+            for _ in range(16):
+                time.sleep(0.25)
+                if not alive(host['pid']):
+                    break
+            else:
+                return self.say('✗ não fechou: pid %d ignorou o pedido' % host['pid'])
+            self.say('✓ fechada; %s no shell' % (host['tty'] or 'a janela'))
+            self.refresh_data()
+            return
         if s['tmux']:
             tmux('kill-session', '-t', '=' + s['tmux'])
         else:

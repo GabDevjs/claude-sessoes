@@ -712,9 +712,27 @@ export const register: Register = on => {
     const killOf = (s: Sess | undefined) => async () => {
       if (!s || s.isSelf) return say('não encerro a sessão desta janela')
       if (s.status === 'closed') return
-      if (s.peers.some(p => p.isHost)) return say('essa sessão segura uma janela aberta; feche ela lá com /exit')
       if (armedId !== s.id) return Promise.all([update($, armed, () => s.id), update($, picked, () => s.id)])
+      const host = s.peers.find(p => p.isHost)
       return act(async () => {
+        if (host) {
+          // um claude comum que abriu o tmux dentro dele: a janela sai do tmux e
+          // volta para ele; aí ele é encerrado e a janela cai no shell
+          const ps = await $.process.run(['ps', '-o', 'comm=', '-p', String(host.pid)])
+          if (!isClaude(ps.stdout)) throw new Error('o processo já não existe')
+          if (host.tty) {
+            await $.process.run(['tmux', 'detach-client', '-t', `/dev/${host.tty}`])
+            await $.clock.sleep(400)
+          }
+          await $.process.run(['kill', '-TERM', String(host.pid)])
+          let gone = false
+          for (let i = 0; i < 16 && !gone; i++) {
+            await $.clock.sleep(250)
+            gone = (await $.process.run(['kill', '-0', String(host.pid)])).exitCode !== 0
+          }
+          if (!gone) throw new Error(`não fechou: pid ${host.pid} ignorou o pedido`)
+          return say(`✓ fechada; ${host.tty || 'a janela'} voltou ao shell`)
+        }
         if (s.tmux) {
           await $.process.run(['tmux', 'kill-session', '-t', `=${s.tmux}`])
         } else {
@@ -733,7 +751,7 @@ export const register: Register = on => {
       })()
     }
     const kill = () => killOf(cur)()
-    const canKill = (s: Sess) => !s.isSelf && s.status !== 'closed' && !s.peers.some(p => p.isHost)
+    const canKill = (s: Sess) => !s.isSelf && s.status !== 'closed'
     const move = (d: number) => () => {
       const nxt = all[Math.max(0, Math.min(all.length - 1, idx + d))]
       return Promise.all([update($, picked, () => nxt?.id ?? ''), update($, armed, () => '')])
@@ -751,7 +769,7 @@ export const register: Register = on => {
           ? { icon: '●', color: s.isSelf ? 'claude' : 'success', word: s.isSelf ? 'aqui' : 'esperando' }
           : { icon: '○', color: 'inactive', word: '' }
     const where = (s: Sess) =>
-      s.isSelf ? '' : s.peers.some(p => p.isHost) ? 'segura sua tela' : s.tmux ? s.tmux.replace(/^cc-/, '') : s.tty
+      s.isSelf ? '' : s.peers.some(p => p.isHost) ? `janela ${s.peers.find(p => p.isHost)?.tty ?? ''}` : s.tmux ? s.tmux.replace(/^cc-/, '') : s.tty
 
     // brilho correndo pela palavra, como o "pensando" do Claude
     const Shimmer = (word: string, rest: string) => {
