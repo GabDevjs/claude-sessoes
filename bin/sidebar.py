@@ -139,7 +139,14 @@ def ensure():
 
 # ── cards (sessão por card) ──────────────────────────────────────────────────
 CONFIG = os.path.expanduser('~/.config/cs/config.json')
-CARD_DEFAULT = {'pattern': '[A-Z][A-Z0-9]+-[0-9]+', 'worktrees': [], 'start': ''}
+CARD_DEFAULT = {
+    'pattern': '[A-Z][A-Z0-9]+-[0-9]+', 'worktrees': [], 'start': '',
+    # o que a barra manda para a sessão do card (f e c); {card} {pr} {repo} {checks} {prs}
+    'onCiFail': 'O CI do PR {pr} ({repo}) falhou em: {checks}. Veja o log com gh run view --log-failed e corrija.',
+    'onReview': 'Chegaram comentários novos de revisão nos PRs do card {card}: {prs}. Leia com gh pr view --comments e trate cada um.',
+}
+REVIEW_SEEN = os.path.expanduser('~/.local/state/cs/review-seen.json')  # PR → até quando você já viu (ms)
+FAILED = ('FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE')
 
 
 def card_cfg():
@@ -189,7 +196,7 @@ def ci_of(rollup):
     states = [str(c.get('conclusion') or c.get('state') or 'PENDING').upper() for c in rollup or []]
     if not states:
         return 'none'
-    if any(x in ('FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE') for x in states):
+    if any(x in FAILED for x in states):
         return 'fail'
     if any(x in ('PENDING', 'IN_PROGRESS', 'QUEUED', 'EXPECTED', 'WAITING', 'REQUESTED') for x in states):
         return 'run'
@@ -204,16 +211,82 @@ def pr_of(repo):
         if not branch:
             return None
         r = subprocess.run(['gh', 'pr', 'view', branch, '--json',
-                            'number,state,isDraft,reviewDecision,url,statusCheckRollup'],
+                            'number,state,isDraft,reviewDecision,url,statusCheckRollup,comments,reviews'],
                            cwd=repo, capture_output=True, text=True, timeout=20)
         if r.returncode != 0:
-            return dict(repo=os.path.basename(repo), branch=branch, number=0)
+            return dict(repo=os.path.basename(repo), path=repo, branch=branch, number=0)
         d = json.loads(r.stdout)
-        return dict(repo=os.path.basename(repo), branch=branch, number=d.get('number') or 0,
+        rollup = d.get('statusCheckRollup') or []
+        failed = [(c.get('name') or c.get('context') or '?', c.get('detailsUrl') or c.get('targetUrl') or '')
+                  for c in rollup if str(c.get('conclusion') or c.get('state') or '').upper() in FAILED]
+        me = gh_login()
+        talk = []  # (quem, quando ms) de comentários e revisões de outras pessoas
+        for c in d.get('comments') or []:
+            a = c.get('author') or {}
+            talk.append((a.get('login') or '', _iso_ms(c.get('createdAt') or ''), bool(a.get('is_bot'))))
+        for v in d.get('reviews') or []:
+            a = v.get('author') or {}
+            talk.append((a.get('login') or '', _iso_ms(v.get('submittedAt') or ''), bool(a.get('is_bot'))))
+        talk = [(w, t) for w, t, bot in talk if w and w != me and not bot and not w.endswith('[bot]')
+                and w not in ('vercel', 'github-actions', 'claude')]
+        return dict(repo=os.path.basename(repo), path=repo, branch=branch, number=d.get('number') or 0,
                     state=d.get('state') or '', draft=bool(d.get('isDraft')), review=d.get('reviewDecision') or '',
-                    url=d.get('url') or '', ci=ci_of(d.get('statusCheckRollup')))
+                    url=d.get('url') or '', ci=ci_of(rollup), failed=failed, talk=talk)
     except Exception:
         return None
+
+
+_login = []
+
+
+def gh_login():
+    """Seu usuário no GitHub (comentários seus não contam como novos)."""
+    if not _login:
+        try:
+            _login.append(subprocess.run(['gh', 'api', 'user', '-q', '.login'], capture_output=True,
+                                         text=True, timeout=10).stdout.strip())
+        except Exception:
+            _login.append('')
+    return _login[0]
+
+
+def review_seen():
+    try:
+        with open(REVIEW_SEEN) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def mark_reviews_seen(prs, first_only=False):
+    """Marca como vistos os comentários dos PRs até agora. first_only: só os PRs
+    que a barra ainda não conhecia (o que já existia antes não é "novo")."""
+    seen = review_seen()
+    now = int(time.time() * 1000)
+    changed = False
+    for p in prs:
+        u = p.get('url')
+        if u and (not first_only or u not in seen):
+            seen[u] = now
+            changed = True
+    if changed:
+        os.makedirs(os.path.dirname(REVIEW_SEEN), exist_ok=True)
+        with open(REVIEW_SEEN + '.tmp', 'w') as f:
+            json.dump(seen, f)
+        os.replace(REVIEW_SEEN + '.tmp', REVIEW_SEEN)
+
+
+def card_state(prs):
+    """O que o card pede de você: checks que falharam, comentários novos e se
+    tudo já entrou."""
+    if not prs:
+        return dict(failed=[], news=[], merged=False)
+    seen = review_seen()
+    live = [p for p in prs if p.get('number') and p.get('state') == 'OPEN']
+    failed = [(p, n, u) for p in live for n, u in p.get('failed') or []]
+    news = [(p, w) for p in live for w, t in p.get('talk') or [] if t > seen.get(p.get('url'), 0)]
+    merged = all(p.get('number') and p.get('state') == 'MERGED' for p in prs)
+    return dict(failed=failed, news=news, merged=merged)
 
 
 def card_prs(root):
@@ -250,6 +323,7 @@ class CardInfo:
                 time.sleep(1)
                 continue
             v = card_prs(root)
+            mark_reviews_seen(v, first_only=True)
             with self.lock:
                 self.data[root] = (time.time(), v)
 
@@ -319,6 +393,57 @@ def card_session(card, args, here_cwd):
         name = new_session(here_cwd, args, name)
     tmux('set-option', '-t', '=' + name + ':', '@cs-card', card)
     return name
+
+
+def git(repo, *args):
+    return subprocess.run(['git', '-C', repo, *args], capture_output=True, text=True, timeout=15)
+
+
+def card_blockers(root):
+    """Por que não dá para remover os worktrees do card ('' = pode): mudança sem
+    commit, commit sem push, ou pasta que não é worktree."""
+    for repo in git_repos(root):
+        name = os.path.basename(repo)
+        if git(repo, 'status', '--porcelain').stdout.strip():
+            return '%s tem mudanças sem commit' % name
+        ahead = git(repo, 'rev-list', '--count', '@{u}..HEAD')
+        if ahead.returncode == 0 and ahead.stdout.strip() not in ('', '0'):
+            return '%s tem commits sem push' % name
+        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+        if not common or os.path.realpath(common) == os.path.realpath(os.path.join(repo, '.git')):
+            return '%s não é um worktree (é o clone principal)' % name
+    return ''
+
+
+def remove_worktrees(root):
+    """git worktree remove de cada repo do card (sem --force: o git recusa o que
+    não estiver limpo). Devolve (removidos, problemas)."""
+    done, bad = [], []
+    for repo in git_repos(root):
+        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+        main = os.path.dirname(common)
+        r = subprocess.run(['git', '-C', main, 'worktree', 'remove', repo], capture_output=True, text=True, timeout=60)
+        (done if r.returncode == 0 else bad).append(os.path.basename(repo))
+    try:
+        if not os.listdir(root):
+            os.rmdir(root)
+    except OSError:
+        pass
+    return done, bad
+
+
+def osc_notify(text):
+    """Notificação do sistema pelo terminal de cada tela do tmux (OSC 9: iTerm2,
+    WezTerm, kitty, Ghostty…), que chega até por ssh."""
+    clean = ''.join(ch for ch in text if ch >= ' ')
+    for line in tmux('list-clients', '-F', '#{client_tty}\t#{client_termtype}').stdout.splitlines():
+        tty, _, kind = line.partition('\t')
+        if tty and re.search(r'iTerm|WezTerm|kitty|ghostty|foot|rio|konsole|contour|Windows', kind, re.I):
+            try:
+                with open(tty, 'w') as f:
+                    f.write('\033]9;Claude Code · %s\007' % clean)
+            except OSError:
+                pass
 
 
 class CardTable:
@@ -898,11 +1023,20 @@ class Sidebar:
         self.asked = {}  # id -> o que pedia no ciclo anterior
         self.xhits = []  # (linha, coluna inicial, coluna final, ação) dos ×
         self.cards = CardInfo()  # PRs e CI dos cards, lidos em segundo plano
+        self.card_sig = {}  # id → (checks que falharam, nº de comentários novos, tudo merged)
 
     def context(self):
         # a sessão desta janela no registro diz a pasta; antes de ela aparecer,
         # vale a pasta do painel do Claude
         return self_ctx(self.items, self.here) or os.getcwd()
+
+    def notify_text(self, text):
+        """Aviso na tela de quem está nesta sessão e no sistema (só a barra vista avisa)."""
+        clients = tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split()
+        for c in clients:
+            tmux('display-message', '-c', c, '-d', '6000', ' ' + text)
+        if clients:
+            osc_notify(text)
 
     def notify(self, s, ask=False):
         """Uma sessão terminou de trabalhar: avisa na tela de quem está nesta sessão.
@@ -965,6 +1099,28 @@ class Sidebar:
             if s.get('asking') and not self.asked.get(s['id']) and not s['isSelf'] and s['id'] in self.prev:
                 self.notify(s, ask=True)
         self.asked = {s['id']: s.get('asking') for s in got}
+        # cards: CI que quebrou, comentário novo, tudo merged → avisa uma vez
+        for s in got:
+            if s['status'] == 'closed' or not s.get('cardRoot'):
+                continue
+            prs = self.cards.get(s['cardRoot'])
+            if prs is None:
+                continue
+            st = card_state(prs)
+            sig = (tuple(sorted({n for _, n, _ in st['failed']})), len(st['news']), st['merged'])
+            old = self.card_sig.get(s['id'])
+            self.card_sig[s['id']] = sig
+            if old is None:
+                continue
+            card = s['card']
+            if sig[0] and set(sig[0]) - set(old[0]):
+                p = st['failed'][0][0]
+                self.notify_text('✗ %s: CI falhou no #%d (%s)  · f na barra corrige' % (card, p['number'], st['failed'][0][1]))
+            if sig[1] > old[1]:
+                self.notify_text('❝ %s: %d comentário%s novo%s de revisão  · c na barra trata'
+                                 % (card, sig[1], 's' if sig[1] > 1 else '', 's' if sig[1] > 1 else ''))
+            if sig[2] and not old[2]:
+                self.notify_text('✓ %s: tudo merged  · l na barra limpa' % card)
         # "não visto" vem do tmux (@cs-seen): igual em todas as barras e no alt+↓
         self.done = {s['id']: s['since'] for s in got if s.get('unread') and not s['isSelf']}
         self.prev = {s['id']: s['status'] for s in got}
@@ -1087,9 +1243,23 @@ class Sidebar:
             quiet = s['status'] == 'busy' and s.get('activeAt') and now * 1000 - s['activeAt'] >= QUIET_MS
             rows = []  # (texto, atributo) das linhas de baixo; ('⎇', segmentos) é a de PRs
             if s.get('cardRoot'):
-                segs = pr_summary(self.cards.get(s['cardRoot']))
+                prs = self.cards.get(s['cardRoot'])
+                segs = pr_summary(prs)
                 if segs:
                     rows.append(('⎇', segs))
+                st = card_state(prs)
+                if st['failed']:
+                    rows.append(('↯', ('✗ CI falhou · f corrige · %s' % st['failed'][0][1], C['error'] | curses.A_BOLD,
+                                       lambda s=s: self.fix_ci(s))))
+                if st['news']:
+                    n = len(st['news'])
+                    rows.append(('↯', ('❝ %d novo%s de revisão · c trata' % (n, 's' if n > 1 else ''),
+                                       C['warning'] | curses.A_BOLD, lambda s=s: self.treat_review(s))))
+                if st['merged'] and not s['isSelf']:
+                    armed = self.armed == 'clean:' + s['id']
+                    rows.append(('↯', ('l de novo: fecha e remove worktrees' if armed else '✓ tudo merged · l limpa',
+                                       (C['error'] if armed else C['success']) | curses.A_BOLD,
+                                       lambda s=s: self.clean(s))))
             if s['status'] == 'busy' and s.get('doing') and not ask:
                 rows.append((s['doing'], C['inactive']))
             elif s.get('prompt'):
@@ -1136,6 +1306,11 @@ class Sidebar:
                 self.put(y + 1, x, ' · ', C['line'])
                 self.put(y + 1, x + 3, fit(tail, inner - (x - 5) - 4), C['subtle'])
             for k, (text, attr) in enumerate(rows):
+                if text == '↯':  # ação do card: clique faz
+                    t, a, fn = attr
+                    self.put(y + 2 + k, 5, fit(t, inner - 2), a)
+                    self.acts.append((y + 2 + k, y + 3 + k, fn))
+                    continue
                 if text == '⎇':  # PRs do card: segmentos coloridos; clique abre a tabela
                     x = 5
                     for t, c in attr:
@@ -1207,7 +1382,7 @@ class Sidebar:
             self.put(h - (4 if self.help else 3), 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
         if self.help:
             self.put(h - 3, 2, fit('↵ abrir  n nova  x/× fechar  j/k', inner), C['subtle'])
-            self.put(h - 2, 2, fit('p PRs do card  r atualizar', inner), C['subtle'])
+            self.put(h - 2, 2, fit('p PRs  f CI  c revisão  l limpa', inner), C['subtle'])
             self.put(h - 1, 2, fit('alt ←→ trocar  ↓ responder  ↑ volta', inner), C['subtle'])
         else:
             self.put(h - 1, 2, '?', C['claude'])
@@ -1274,6 +1449,67 @@ class Sidebar:
             enter(new_session(folder, []), self.here)
         except Exception as e:  # noqa
             self.say('✗ ' + str(e)[:80])
+        self.refresh_data()
+
+    def chosen(self, s=None):
+        return s if s is not None else (self.items[self.cur] if 0 <= self.cur < len(self.items) else None)
+
+    def send(self, s, text):
+        """Escreve um pedido no Claude da sessão, como se você digitasse."""
+        if not s['tmux']:
+            return self.say('✗ só mando para sessões do tmux')
+        if s.get('asking'):
+            return self.say('✗ ela está pedindo algo: responda antes (alt+↓)')
+        pane = claude_pane(s['tmux'])
+        if not pane:
+            return self.say('✗ não achei o Claude dessa sessão')
+        tmux('send-keys', '-t', pane, '-l', text)
+        tmux('send-keys', '-t', pane, 'Enter')
+        return True
+
+    def fix_ci(self, s=None):
+        s = self.chosen(s)
+        st = card_state(self.cards.get(s['cardRoot']) if s and s.get('cardRoot') else None)
+        if not st['failed']:
+            return self.say('nenhum CI falhando neste card')
+        p = st['failed'][0][0]
+        checks = ', '.join('%s (%s)' % (n, u) for q, n, u in st['failed'] if q is p)
+        text = card_cfg()['onCiFail'].format(card=s['card'], pr='#%d' % p['number'], repo=p['repo'], checks=checks,
+                                             prs=p.get('url', ''))
+        if self.send(s, text) is True:
+            self.say('→ pedi para corrigir o CI do #%d' % p['number'])
+
+    def treat_review(self, s=None):
+        s = self.chosen(s)
+        prs = self.cards.get(s['cardRoot']) if s and s.get('cardRoot') else None
+        st = card_state(prs)
+        if not st['news']:
+            return self.say('nenhum comentário novo neste card')
+        urls = sorted({p.get('url', '') for p, _ in st['news']})
+        text = card_cfg()['onReview'].format(card=s['card'], prs=' '.join(urls), pr='', repo='', checks='')
+        if self.send(s, text) is True:
+            mark_reviews_seen([p for p in prs if p.get('url') in urls])
+            self.say('→ pedi para tratar %d comentário(s)' % len(st['news']))
+
+    def clean(self, s=None):
+        s = self.chosen(s)
+        root = s.get('cardRoot') if s else ''
+        st = card_state(self.cards.get(root) if root else None)
+        if not root or not st['merged']:
+            return self.say('só limpo card com todos os PRs merged')
+        if s['tmux'] == self.here:
+            return self.say('✗ esta é a sessão em que você está: limpe de outra')
+        if self.armed != 'clean:' + s['id']:
+            self.armed = 'clean:' + s['id']
+            return
+        self.armed = ''
+        why = card_blockers(root)
+        if why:
+            return self.say('✗ não limpei: ' + why)
+        if s['tmux']:
+            tmux('kill-session', '-t', '=' + s['tmux'])
+        done, bad = remove_worktrees(root)
+        self.say(('✓ %s limpo: %s' % (s['card'], ', '.join(done))) + ('  ✗ ficou: ' + ', '.join(bad) if bad else ''))
         self.refresh_data()
 
     def card_table(self, s=None):
@@ -1388,6 +1624,12 @@ class Sidebar:
                 self.close()
             elif k == ord('p'):
                 self.card_table()
+            elif k == ord('f'):
+                self.fix_ci()
+            elif k == ord('c'):
+                self.treat_review()
+            elif k == ord('l'):
+                self.clean()
             elif k == ord('r'):
                 self.refresh_data()
             elif k == ord('?'):

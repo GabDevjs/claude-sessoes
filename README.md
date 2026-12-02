@@ -108,6 +108,23 @@ O padrão do card e as pastas ficam em `~/.config/cs/config.json`:
 Sem configuração, o card é reconhecido pelo padrão `ABC-123` no caminho da
 pasta, e sem worktree a sessão abre na pasta atual.
 
+O cartão também avisa o que o card pede de você, e uma tecla resolve:
+
+- `✗ CI falhou · f corrige`: manda para a sessão do card o check que quebrou, com o link do log.
+- `❝ 2 novos de revisão · c trata`: comentários ou revisões de outras pessoas desde a
+  última vez; manda a sessão tratar e marca como vistos. O que já existia quando a barra
+  conheceu o PR não conta como novo.
+- `✓ tudo merged · l limpa`: com todos os PRs merged, `l` duas vezes fecha a sessão e
+  remove os worktrees do card (`git worktree remove`, sem `--force`; recusa se houver
+  mudança sem commit, commit sem push ou se a pasta for o clone principal). A branch fica.
+
+Cada mudança dessas também vira uma notificação. Os textos mandados para a sessão são
+configuráveis (`onCiFail`, `onReview`, com `{card}`, `{pr}`, `{repo}`, `{checks}`, `{prs}`):
+
+```json
+{ "cards": { "onReview": "/tratar-revisao {card}" } }
+```
+
 ### Outra máquina
 
 ```
