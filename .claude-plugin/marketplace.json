@@ -1,0 +1,11 @@
+{
+  "name": "claude-sessoes",
+  "owner": { "name": "GabDevjs" },
+  "plugins": [
+    {
+      "name": "sessoes-hub",
+      "source": "./",
+      "description": "Sessões do Claude Code no estilo do opencode: barra lateral no tmux, troca de sessão sem fechar janela"
+    }
+  ]
+}

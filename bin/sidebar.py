@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""Barra lateral de sessões do Claude Code, num pane do tmux à esquerda.
+Faz parte do mod sessoes-hub (instalada pelo bin/install.py dele).
+
+Cada sessão do tmux criada pelo `cs` tem dois panes: esta barra (esquerda) e o
+Claude (direita). Trocar de sessão é `tmux switch-client`: a tela troca inteira,
+sem cobrir janela nem deixar Claude pausado embaixo.
+
+Uso:
+  sidebar.py                 desenha a barra (roda dentro do pane da esquerda)
+  sidebar.py new DIR [args]  cria uma sessão com o layout e imprime o nome
+  sidebar.py ensure          põe a barra nas sessões cc-* que ainda não têm
+"""
+import curses
+import glob
+import json
+import locale
+import os
+import re
+import subprocess
+import sys
+import time
+
+H = os.path.expanduser('~/.claude')
+SELF = os.path.abspath(__file__)
+WIDTH = 36
+SPIN = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢']
+EMPTY_MS = 10 * 60 * 1000
+
+
+# ── tmux ─────────────────────────────────────────────────────────────────────
+def tmux(*args, check=False):
+    r = subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=5)
+    if check and r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or 'tmux ' + args[0] + ' falhou')
+    return r
+
+
+def look():
+    for k, v in (('mouse', 'on'), ('status', 'off'), ('detach-on-destroy', 'off'),
+                 ('pane-border-style', 'fg=colour237'), ('pane-active-border-style', 'fg=colour237'),
+                 ('focus-events', 'on')):
+        tmux('set-option', '-g', k, v)
+
+
+def add_sidebar(name, claude_pane, cwd):
+    """Põe a barra à esquerda do pane do Claude e devolve o foco ao Claude."""
+    side = tmux('split-window', '-h', '-b', '-l', str(WIDTH), '-t', claude_pane, '-c', cwd or os.getcwd(),
+                '-P', '-F', '#{pane_id}', 'python3', '-I', SELF, check=True).stdout.strip()
+    tmux('set-option', '-t', '=' + name + ':', '@cs-sidebar', side)
+    tmux('set-option', '-t', '=' + name + ':', '@cs-claude', claude_pane)
+    tmux('select-pane', '-t', claude_pane)
+    return side
+
+
+def new_session(cwd, args, name=None):
+    name = name or 'cc-%d' % int(time.time())
+    r = tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', '200', '-y', '50',
+             '-P', '-F', '#{pane_id}', 'claude', *args)
+    if r.returncode != 0:
+        if 'duplicate session' in r.stderr:
+            return name
+        raise RuntimeError(r.stderr.strip() or 'tmux new-session falhou')
+    look()
+    add_sidebar(name, r.stdout.strip(), cwd)
+    return name
+
+
+def ensure():
+    r = tmux('list-sessions', '-F', '#{session_name}\t#{@cs-sidebar}')
+    for line in r.stdout.splitlines():
+        name, _, side = line.partition('\t')
+        if not name.startswith('cc-') or side:
+            continue
+        panes = tmux('list-panes', '-t', '=' + name, '-F', '#{pane_id}\t#{pane_current_command}\t#{pane_current_path}').stdout
+        for p in panes.splitlines():
+            pid, cmd, path = (p.split('\t') + ['', '', ''])[:3]
+            if cmd == 'claude' or 'claude' in cmd:
+                add_sidebar(name, pid, path)
+                break
+    look()
+
+
+# ── leitura das sessões (mesma regra do mod sessoes-hub) ─────────────────────
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def parent(pid):
+    try:
+        return int(open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()[1])
+    except Exception:
+        return 0
+
+
+def tail_meta(path):
+    title, prompt = '', ''
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 600000))
+            for raw in f.read().splitlines():
+                if b'"ai-title"' in raw or b'"custom-title"' in raw:
+                    try:
+                        o = json.loads(raw)
+                        title = o.get('customTitle') or o.get('aiTitle') or title
+                    except Exception:
+                        pass
+                elif b'"last-prompt"' in raw:
+                    try:
+                        prompt = json.loads(raw).get('lastPrompt') or prompt
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return title, prompt
+
+
+def jsonl_for(cwd, sid):
+    return os.path.join(H, 'projects', re.sub(r'[^A-Za-z0-9]', '-', cwd), sid + '.jsonl')
+
+
+_meta_cache = {}
+
+
+def meta(path):
+    try:
+        m = os.path.getmtime(path)
+    except Exception:
+        return '', ''
+    hit = _meta_cache.get(path)
+    if hit and hit[0] == m:
+        return hit[1]
+    v = tail_meta(path)
+    _meta_cache[path] = (m, v)
+    return v
+
+
+def scan():
+    hosts = set()
+    att = {}
+    r = tmux('list-clients', '-F', '#{client_pid}')
+    for line in r.stdout.split():
+        q = parent(int(line))
+        for _ in range(12):
+            if q <= 1:
+                break
+            hosts.add(q)
+            q = parent(q)
+    for line in tmux('list-sessions', '-F', '#{session_name} #{session_attached}').stdout.splitlines():
+        k, _, v = line.rpartition(' ')
+        att[k] = v != '0'
+
+    by, peers = {}, {}
+    for f in glob.glob(os.path.join(H, 'sessions', '*.json')):
+        try:
+            d = json.load(open(f))
+        except Exception:
+            continue
+        pid = d.get('pid')
+        if not pid or not alive(pid):
+            continue
+        sid, cwd = d.get('sessionId', ''), d.get('cwd', '')
+        try:
+            tty = os.readlink('/proc/%d/fd/0' % pid).replace('/dev/', '')
+        except Exception:
+            tty = ''
+        s = dict(id=sid, pid=pid, cwd=cwd, status='busy' if d.get('status') == 'busy' else 'idle',
+                 updatedAt=d.get('updatedAt') or d.get('startedAt') or 0,
+                 tmux=(d.get('tmux') or '').split(':')[0], tty=tty, copies=1)
+        peers.setdefault(sid, []).append(dict(pid=pid, tmux=s['tmux'], tty=tty, isHost=pid in hosts,
+                                              attached=bool(s['tmux']) and att.get(s['tmux'], True)))
+        old = by.get(sid)
+        if old:
+            s['copies'] = old['copies'] + 1
+            if (bool(old['tmux']), old['updatedAt']) > (bool(s['tmux']), s['updatedAt']):
+                old['copies'] = s['copies']
+                s = old
+        by[sid] = s
+    out = list(by.values())
+    for s in out:
+        s['title'], s['prompt'] = meta(jsonl_for(s['cwd'], s['id']))
+        s['peers'] = peers.get(s['id'], [])
+    n = 0
+    for p in sorted(glob.glob(os.path.join(H, 'projects', '*', '*.jsonl')), key=os.path.getmtime, reverse=True):
+        sid = os.path.basename(p)[:-6]
+        if sid in by or os.path.getsize(p) < 2000:
+            continue
+        title, prompt = meta(p)
+        if not title and not prompt:
+            continue
+        cwd = ''
+        with open(p, 'rb') as f:
+            for raw in f.read(200000).splitlines():
+                m = re.search(rb'"cwd":"([^"]+)"', raw)
+                if m:
+                    cwd = m.group(1).decode()
+                    break
+        out.append(dict(id=sid, pid=0, cwd=cwd, status='closed', updatedAt=int(os.path.getmtime(p) * 1000),
+                        tmux='', tty='', copies=0, title=title, prompt=prompt, peers=[]))
+        n += 1
+        if n >= 6:
+            break
+    return out
+
+
+# ── ações ────────────────────────────────────────────────────────────────────
+def enter(name, here):
+    # volta o foco do Claude desta sessão antes de sair, para cair nele na volta
+    claude = tmux('show-options', '-t', '=' + here + ':', '-v', '@cs-claude').stdout.strip()
+    if claude:
+        tmux('select-pane', '-t', claude)
+    tmux('switch-client', '-t', '=' + name, check=True)
+
+
+def resume(s, here):
+    name = 'cc-' + s['id'][:8]
+    if tmux('has-session', '-t', '=' + name).returncode == 0:
+        return enter(name, here)
+    if subprocess.run(['pgrep', '-f', '--', '--resume ' + s['id']], capture_output=True).returncode == 0:
+        raise RuntimeError('já está abrindo em outro lugar')
+    new_session(s['cwd'] or os.getcwd(), ['--resume', s['id']], name)
+    enter(name, here)
+
+
+def bring(s, here):
+    me = next((p for p in s['peers'] if p['pid'] == s['pid']), None)
+    if me and me['isHost']:
+        other = next((p for p in s['peers'] if p['tmux']), None)
+        if other:
+            return enter(other['tmux'], here)
+        raise RuntimeError('%s segura uma janela: /exit lá' % (s['tty'] or 'ela'))
+    comm = subprocess.run(['ps', '-o', 'comm=', '-p', str(s['pid'])], capture_output=True, text=True).stdout.strip()
+    if comm != 'claude':
+        raise RuntimeError('o processo já não existe')
+    os.kill(s['pid'], 15)
+    for _ in range(20):
+        time.sleep(0.25)
+        if not alive(s['pid']):
+            break
+    else:
+        os.kill(s['pid'], 9)
+    resume(dict(s, status='closed'), here)
+
+
+# ── desenho ──────────────────────────────────────────────────────────────────
+C = {}
+
+
+def colors():
+    curses.start_color()
+    curses.use_default_colors()
+    rich = curses.COLORS >= 256
+    table = {
+        'claude': 173 if rich else curses.COLOR_RED,
+        'success': 71 if rich else curses.COLOR_GREEN,
+        'warning': 179 if rich else curses.COLOR_YELLOW,
+        'error': 167 if rich else curses.COLOR_RED,
+        'subtle': 242 if rich else curses.COLOR_WHITE,
+        'inactive': 246 if rich else curses.COLOR_WHITE,
+        'text': -1,
+    }
+    for i, (k, fg) in enumerate(table.items(), start=1):
+        curses.init_pair(i, fg, -1)  # fundo -1 = o do terminal (transparente)
+        C[k] = curses.color_pair(i)
+
+
+def ago(ms):
+    s = max(0, int(time.time() - ms / 1000))
+    if s < 60:
+        return 'agora'
+    if s < 3600:
+        return '%dm' % (s // 60)
+    if s < 86400:
+        return '%dh' % (s // 3600)
+    return '%dd' % (s // 86400)
+
+
+def fit(t, n):
+    t = ' '.join((t or '').split())
+    return t if len(t) <= n else t[:max(1, n - 1)] + '…'
+
+
+class Sidebar:
+    def __init__(self, scr):
+        self.scr = scr
+        self.here = tmux('display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''), '#S').stdout.strip()
+        self.items, self.hits = [], []
+        self.cur = 0
+        self.armed = ''
+        self.msg, self.msg_at = '', 0.0
+        self.help = False
+        self.picker = False  # lista de pastas do "+ nova sessão"
+        self.pick = 0
+        self.acts = []  # (topo, base, ação) das linhas clicáveis que não são sessões
+        self.focused = False
+        self.last_scan = 0.0
+
+    def say(self, m):
+        self.msg, self.msg_at = m, time.time()
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                self.scr.addnstr(y, x, text, max(0, w - x - (1 if y == h - 1 else 0)), attr)
+            except curses.error:
+                pass
+
+    def refresh_data(self):
+        try:
+            got = scan()
+        except Exception as e:  # noqa
+            self.say('✗ ' + str(e)[:60])
+            return
+        order = {'busy': 0, 'idle': 1, 'closed': 2}
+        for s in got:
+            s['isSelf'] = s['tmux'] == self.here and s['status'] != 'closed'
+        got.sort(key=lambda s: (not s['isSelf'], order[s['status']], -s['updatedAt']))
+        keep = self.items[self.cur]['id'] if 0 <= self.cur < len(self.items) else None
+        self.items = got
+        ids = [s['id'] for s in got]
+        if keep in ids:
+            self.cur = ids.index(keep)
+        self.cur = min(self.cur, max(0, len(got) - 1))
+        self.last_scan = time.time()
+        # o Claude desta sessão saiu: a barra encerra a sessão junto
+        claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
+        panes = tmux('list-panes', '-a', '-F', '#{pane_id}')
+        if claude and panes.returncode == 0 and claude not in panes.stdout.split():
+            tmux('kill-session', '-t', '=' + self.here)
+            sys.exit(0)
+
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        inner = w - 4
+        spin = SPIN[int(time.time() / 0.14) % len(SPIN)]
+        live = [s for s in self.items if s['status'] != 'closed']
+        closed = [s for s in self.items if s['status'] == 'closed']
+        busy = sum(1 for s in live if s['status'] == 'busy')
+        self.hits = []
+        self.acts = []
+
+        self.put(0, 1, (spin if busy else '✻') + ' ', C['claude'])
+        self.put(0, 3, 'Sessões', curses.A_BOLD)
+        count = '%d trabalhando' % busy if busy else '%d abertas' % len(live)
+        self.put(0, max(12, w - len(count) - 1), count, C['subtle'])
+        # + nova sessão: abre a lista de pastas; clicar numa pasta cria a sessão nela
+        self.put(1, 2, '+', C['claude'] | curses.A_BOLD)
+        self.put(1, 4, 'nova sessão', (curses.A_BOLD if self.picker else 0) | (0 if self.picker else C['inactive']))
+        self.acts.append((1, 2, self.toggle_picker))
+        y = 2
+        if self.picker:
+            for k, folder in enumerate(self.folders()):
+                sel = k == self.pick
+                self.put(y, 4, '❯' if sel else ' ', C['claude'])
+                self.put(y, 6, fit(folder.replace(os.path.expanduser('~'), '~'), inner - 3),
+                         curses.A_BOLD if sel else C['inactive'])
+                self.acts.append((y, y + 1, lambda f=folder: self.new(f)))
+                y += 1
+            self.put(y, 6, 'esc cancela', C['subtle'])
+            y += 1
+        y += 1
+
+        for s in live:
+            i = self.items.index(s)
+            sel = self.focused and i == self.cur
+            if s['status'] == 'busy':
+                icon, color, word = spin, C['claude'], 'trabalhando'
+            elif s['isSelf']:
+                icon, color, word = '●', C['claude'], 'aqui'
+            else:
+                icon, color, word = '●', C['success'], 'esperando'
+            where = '' if s['isSelf'] else (s['tmux'][3:] if s['tmux'] else s['tty'])
+            path = '/'.join(s['cwd'].replace(os.path.expanduser('~'), '~').split('/')[-2:])
+            age = ago(s['updatedAt'])
+            title = fit(s.get('title') or s['id'][:8], inner - len(age) - 3)
+            lines = 3 if s.get('prompt') else 2
+            top = y
+            if s['isSelf']:
+                self.put(y, 0, '╭' + '─' * (w - 2) + '╮', C['claude'])
+                for k in range(lines):
+                    self.put(y + 1 + k, 0, '│', C['claude'])
+                    self.put(y + 1 + k, w - 1, '│', C['claude'])
+                self.put(y + 1 + lines, 0, '╰' + '─' * (w - 2) + '╯', C['claude'])
+                y += 1
+            self.put(y, 2, '❯' if sel else icon, C['claude'] if sel else color)
+            self.put(y, 4, title, curses.A_BOLD if (s['isSelf'] or sel) else 0)
+            self.put(y, w - len(age) - 2, age, C['subtle'])
+            meta_line = ' · '.join(x for x in (word, where, path) if x)
+            self.put(y + 1, 4, fit(meta_line, inner - 2), color | (0 if s['status'] == 'busy' else curses.A_DIM))
+            if s.get('prompt'):
+                self.put(y + 2, 4, fit(s['prompt'], inner - 2), C['inactive'] | curses.A_ITALIC)
+            y += lines
+            extra = []
+            if s['copies'] > 1:
+                extra.append(('⚠ aberta %d× ao mesmo tempo' % s['copies'], C['warning']))
+            if self.armed == s['id']:
+                extra.append(('x de novo fecha', C['error']))
+            if self.armed == 'move:' + s['id']:
+                extra.append(('trabalhando: enter de novo traz', C['warning']))
+            for text, attr in extra:
+                self.put(y, 4, fit(text, inner - 2), attr)
+                y += 1
+            if s['isSelf']:
+                y += 1
+            self.hits.append((top, y, i))
+            y += 1
+
+        if closed:
+            self.put(y, 2, 'recentes', C['subtle'])
+            y += 1
+            for s in closed:
+                i = self.items.index(s)
+                sel = self.focused and i == self.cur
+                age = ago(s['updatedAt'])
+                self.put(y, 2, '❯' if sel else '○', C['claude'] if sel else C['inactive'])
+                self.put(y, 4, fit(s.get('title') or s.get('prompt') or s['id'][:8], inner - len(age) - 3),
+                         0 if sel else C['inactive'])
+                self.put(y, w - len(age) - 2, age, C['subtle'])
+                self.hits.append((y, y + 1, i))
+                y += 1
+
+        if self.msg and time.time() - self.msg_at < 5:
+            self.put(h - 3, 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
+        if self.help:
+            self.put(h - 2, 2, fit('↵ abrir  n nova  x fechar  j/k', inner), C['subtle'])
+            self.put(h - 1, 2, fit('r atualizar  ? esconder', inner), C['subtle'])
+        else:
+            self.put(h - 1, 2, '? atalhos', C['subtle'])
+        scr.noutrefresh()
+        curses.doupdate()
+
+    # ações com a mesma regra do mod
+    def open(self, i):
+        if not 0 <= i < len(self.items):
+            return
+        s = self.items[i]
+        self.cur = i
+        if s.get('isSelf'):
+            claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
+            if claude:
+                tmux('select-pane', '-t', claude)
+            return
+        try:
+            if s['status'] == 'closed':
+                self.say('→ retomando…')
+                self.draw()
+                return resume(s, self.here)
+            if s['tmux']:
+                return enter(s['tmux'], self.here)
+            if s['status'] == 'busy' and self.armed != 'move:' + s['id']:
+                self.armed = 'move:' + s['id']
+                return
+            self.say('→ trazendo do %s…' % (s['tty'] or 'terminal'))
+            self.draw()
+            bring(s, self.here)
+        except Exception as e:  # noqa
+            self.say('✗ ' + str(e)[:80])
+        finally:
+            if not self.armed.startswith('move:') or self.armed != 'move:' + s['id']:
+                self.armed = ''
+            self.refresh_data()
+
+    def folders(self):
+        claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
+        here = tmux('display-message', '-p', '-t', claude, '#{pane_current_path}').stdout.strip() if claude else ''
+        seen, out = set(), []
+        for f in [here] + [s['cwd'] for s in self.items] + [os.path.expanduser('~')]:
+            if f and f not in seen and os.path.isdir(f):
+                seen.add(f)
+                out.append(f)
+        return out[:7]
+
+    def toggle_picker(self):
+        self.picker = not self.picker
+        self.pick = 0
+
+    def new(self, folder=None):
+        self.picker = False
+        folder = folder or (self.folders() or [os.getcwd()])[0]
+        self.say('→ nova sessão em ' + folder.replace(os.path.expanduser('~'), '~'))
+        self.draw()
+        try:
+            enter(new_session(folder, []), self.here)
+        except Exception as e:  # noqa
+            self.say('✗ ' + str(e)[:80])
+        self.refresh_data()
+
+    def close(self):
+        s = self.items[self.cur] if 0 <= self.cur < len(self.items) else None
+        if not s or s.get('isSelf'):
+            return self.say('esta é a sessão em que você está')
+        if not s['tmux']:
+            return self.say('só fecho sessões do tmux')
+        if any(p['isHost'] for p in s['peers']):
+            return self.say('ela segura uma janela: /exit lá')
+        if self.armed != s['id']:
+            self.armed = s['id']
+            return
+        tmux('kill-session', '-t', '=' + s['tmux'])
+        self.armed = ''
+        self.say('✓ fechada')
+        self.refresh_data()
+
+    def run(self):
+        curses.curs_set(0)
+        curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON4_PRESSED |
+                         getattr(curses, 'BUTTON5_PRESSED', 0))
+        curses.mouseinterval(0)
+        self.scr.timeout(140)
+        self.scr.keypad(True)
+        colors()
+        self.refresh_data()
+        while True:
+            active = tmux('display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''), '#{pane_active}')
+            self.focused = active.stdout.strip() == '1'
+            if time.time() - self.last_scan > 2:
+                self.refresh_data()
+            self.draw()
+            k = self.scr.getch()
+            if k == -1:
+                continue
+            if k == curses.KEY_MOUSE:
+                try:
+                    _, _, my, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    act = next((fn for top, bottom, fn in self.acts if top <= my < bottom), None)
+                    if act:
+                        act()
+                        continue
+                    for top, bottom, i in self.hits:
+                        if top <= my < bottom:
+                            self.open(i)
+                            break
+                continue
+            if self.picker:
+                n = len(self.folders())
+                if k in (ord('j'), curses.KEY_DOWN):
+                    self.pick = min(n - 1, self.pick + 1)
+                elif k in (ord('k'), curses.KEY_UP):
+                    self.pick = max(0, self.pick - 1)
+                elif k in (10, 13, curses.KEY_ENTER, ord('o')):
+                    folders = self.folders()
+                    if folders:
+                        self.new(folders[min(self.pick, len(folders) - 1)])
+                elif k in (27, ord('n')):
+                    self.picker = False
+                continue
+            if k in (ord('j'), curses.KEY_DOWN):
+                self.cur = min(len(self.items) - 1, self.cur + 1)
+                self.armed = ''
+            elif k in (ord('k'), curses.KEY_UP):
+                self.cur = max(0, self.cur - 1)
+                self.armed = ''
+            elif k in (10, 13, curses.KEY_ENTER, ord('o')):
+                self.open(self.cur)
+            elif k == ord('n'):
+                self.toggle_picker()
+            elif k == ord('x'):
+                self.close()
+            elif k == ord('r'):
+                self.refresh_data()
+            elif k == ord('?'):
+                self.help = not self.help
+            elif k == 27:  # esc devolve o foco ao Claude
+                claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
+                if claude:
+                    tmux('select-pane', '-t', claude)
+
+
+def main():
+    locale.setlocale(locale.LC_ALL, '')
+    os.environ.setdefault('ESCDELAY', '25')
+    if len(sys.argv) > 1 and sys.argv[1] == 'new':
+        cwd = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
+        print(new_session(cwd, sys.argv[3:]))
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == 'ensure':
+        ensure()
+        return
+    if not os.environ.get('TMUX'):
+        sys.exit('a barra roda dentro de um pane do tmux (use cs)')
+    curses.wrapper(lambda scr: Sidebar(scr).run())
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,12 @@
+#!/bin/sh
+# cs: abre o Claude Code no layout de sessões do tmux (mod sessoes-hub): barra lateral à esquerda
+# (~/.local/share/cs/sidebar.py) e o Claude à direita. Trocar de sessão pela
+# barra troca a tela inteira, sem cobrir janela.
+# Uso igual ao do claude: cs, cs --continue, cs --resume <id>…
+SB="$HOME/.local/share/cs/sidebar.py"
+command -v tmux >/dev/null 2>&1 && [ -f "$SB" ] || exec claude "$@"
+name=$(python3 -I "$SB" new "$PWD" "$@") || exec claude "$@"
+if [ -n "$TMUX" ]; then
+  exec tmux switch-client -t "=$name"
+fi
+exec tmux attach-session -t "=$name"

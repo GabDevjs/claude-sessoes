@@ -1,0 +1,622 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+
+import type { Scan, Sess } from '../types'
+
+const PANE = 'sessoes-hub'
+// largura da coluna lateral: o fluxo do agente fica com o resto da tela
+const SIDE = 44
+// o spinner do Claude Code
+const SPIN = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢']
+const TITLE = 'Sessões'
+
+const sessions = atom({ plugin: 'sessoes-hub', key: 'sessions' } as const, [], { shape: 'sessions-3' })
+const inTmux = atom({ plugin: 'sessoes-hub', key: 'inTmux' } as const, false, { shape: 'intmux-1' })
+const error = atom({ plugin: 'sessoes-hub', key: 'error' } as const, '', { shape: 'error-1' })
+const picked = atom({ plugin: 'sessoes-hub', key: 'picked' } as const, '', { shape: 'picked-2' })
+const armed = atom({ plugin: 'sessoes-hub', key: 'armed' } as const, '', { shape: 'armed-1' })
+const frame = atom({ plugin: 'sessoes-hub', key: 'frame' } as const, 0, { shape: 'frame-1' })
+const sidebar = atom({ plugin: 'sessoes-hub', key: 'sidebar' } as const, false, { shape: 'sidebar-1' })
+const last = atom({ plugin: 'sessoes-hub', key: 'last' } as const, '', { shape: 'last-1' })
+
+// Lê ~/.claude/sessions (registro das sessões vivas, de qualquer terminal) e o
+// fim de cada histórico em ~/.claude/projects (título e última mensagem).
+// argv[1] = id da sessão desta janela. A janela também é reconhecida pela
+// cadeia de processos: qualquer ancestral do scanner é "esta janela".
+const SCAN = String.raw`
+import json, os, glob, re, sys, subprocess, time
+H = os.path.expanduser('~/.claude')
+self_id = sys.argv[1] if len(sys.argv) > 1 else ''
+reap = len(sys.argv) > 2 and sys.argv[2] == 'reap'
+EMPTY_MS = 10 * 60 * 1000
+now_ms = int(time.time() * 1000)
+att = {}
+try:
+    r = subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name} #{session_attached}'], capture_output=True, text=True, timeout=3)
+    for line in r.stdout.splitlines():
+        k, _, v = line.rpartition(' ')
+        att[k] = v != '0'
+except Exception:
+    pass
+anc, p = set(), os.getpid()
+for _ in range(12):
+    try:
+        p = int(open('/proc/%d/stat' % p).read().rsplit(')', 1)[1].split()[1])
+    except Exception:
+        break
+    if p <= 1: break
+    anc.add(p)
+self_pid = 0
+for a in sorted(anc, reverse=True):
+    try:
+        if open('/proc/%d/comm' % a).read().strip() == 'claude':
+            self_pid = a; break
+    except Exception:
+        pass
+self_tmux = ''
+if os.environ.get('TMUX'):
+    try:
+        self_tmux = subprocess.run(['tmux', 'display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''), '#S'],
+            capture_output=True, text=True, timeout=3).stdout.strip()
+    except Exception:
+        pass
+def parent(pid):
+    try:
+        return int(open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()[1])
+    except Exception:
+        return 0
+hosts = set()
+try:
+    r = subprocess.run(['tmux', 'list-clients', '-F', '#{client_pid}'], capture_output=True, text=True, timeout=3)
+    for line in r.stdout.split():
+        q = parent(int(line))
+        for _ in range(12):
+            if q <= 1: break
+            hosts.add(q); q = parent(q)
+except Exception:
+    pass
+peers = {}
+def alive(pid):
+    try:
+        os.kill(pid, 0); return True
+    except Exception:
+        return False
+def tail_meta(path):
+    title, prompt = '', ''
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 600000))
+            for raw in f.read().splitlines():
+                if b'"ai-title"' in raw or b'"custom-title"' in raw:
+                    try:
+                        o = json.loads(raw); title = o.get('customTitle') or o.get('aiTitle') or title
+                    except Exception: pass
+                elif b'"last-prompt"' in raw:
+                    try: prompt = json.loads(raw).get('lastPrompt') or prompt
+                    except Exception: pass
+    except Exception: pass
+    return title, prompt
+def jsonl_for(cwd, sid):
+    return os.path.join(H, 'projects', re.sub(r'[^A-Za-z0-9]', '-', cwd), sid + '.jsonl')
+by = {}
+for f in glob.glob(os.path.join(H, 'sessions', '*.json')):
+    try: d = json.load(open(f))
+    except Exception: continue
+    pid = d.get('pid')
+    if not pid or not alive(pid): continue
+    sid = d.get('sessionId', ''); cwd = d.get('cwd', '')
+    try: tty = os.readlink('/proc/%d/fd/0' % pid).replace('/dev/', '')
+    except Exception: tty = ''
+    me = pid in anc or sid == self_id
+    s = dict(id=sid, pid=pid, name=d.get('name', ''), title='', prompt='', cwd=cwd,
+        status='busy' if d.get('status') == 'busy' else 'idle',
+        updatedAt=d.get('updatedAt') or d.get('startedAt') or 0,
+        tmux=(d.get('tmux') or '').split(':')[0], tty=tty, isSelf=me, copies=1,
+        startedAt=d.get('startedAt') or 0)
+    peers.setdefault(sid, []).append(dict(pid=pid, tmux=s['tmux'], tty=tty, startedAt=s['startedAt'], isMe=pid in anc, isHost=pid in hosts,
+        status=s['status'], attached=bool(s['tmux']) and att.get(s['tmux'], True)))
+    old = by.get(sid)
+    if old:
+        s['copies'] = old['copies'] + 1
+        rank = lambda x: (x['isSelf'], bool(x['tmux']), x['updatedAt'])
+        keep_new = rank(s) >= rank(old)
+        if not keep_new:
+            old['copies'] = s['copies']; s = old
+        s['isSelf'] = s['isSelf'] or old['isSelf']
+    by[sid] = s
+out = list(by.values())
+keep = []
+for s in out:
+    s['peers'] = peers.get(s['id'], [])
+    s['title'], s['prompt'] = tail_meta(jsonl_for(s['cwd'], s['id']))
+    s['isEmpty'] = not s['title'] and not s['prompt']
+    # sessão vazia em segundo plano, ociosa e sem ninguém olhando há 10 min: encerra
+    if (reap and s['isEmpty'] and s['tmux'] and not s['isSelf'] and s['status'] == 'idle'
+            and not att.get(s['tmux'], True) and now_ms - max(s['startedAt'], s['updatedAt']) >= EMPTY_MS):
+        try:
+            subprocess.run(['tmux', 'kill-session', '-t', '=' + s['tmux']], timeout=3)
+            continue
+        except Exception:
+            pass
+    keep.append(s)
+out = keep
+n = 0
+for p in sorted(glob.glob(os.path.join(H, 'projects', '*', '*.jsonl')), key=os.path.getmtime, reverse=True):
+    sid = os.path.basename(p)[:-6]
+    if sid in by or os.path.getsize(p) < 2000: continue
+    title, prompt = tail_meta(p)
+    if not title and not prompt: continue
+    cwd = ''
+    with open(p, 'rb') as f:
+        for raw in f.read(200000).splitlines():
+            m = re.search(rb'"cwd":"([^"]+)"', raw)
+            if m:
+                cwd = m.group(1).decode(); break
+    out.append(dict(id=sid, pid=0, name='', title=title, prompt=prompt, cwd=cwd, status='closed',
+        updatedAt=int(os.path.getmtime(p) * 1000), tmux='', tty='', isSelf=False, copies=0, startedAt=0, isEmpty=False, peers=[]))
+    n += 1
+    if n >= 6: break
+has_sidebar = False
+if self_tmux:
+    try:
+        has_sidebar = bool(subprocess.run(['tmux', 'show-options', '-t', '=' + self_tmux + ':', '-v', '@cs-sidebar'],
+            capture_output=True, text=True, timeout=3).stdout.strip())
+    except Exception:
+        pass
+print(json.dumps(dict(inTmux=bool(os.environ.get('TMUX')), selfPid=self_pid, selfTmux=self_tmux,
+    hasSidebar=has_sidebar, list=out)))
+`
+
+async function scan($: any, reap = false): Promise<Scan> {
+  const selfId: string = await $.session.id()
+  const r = await $.process.run(['python3', '-I', '-c', SCAN, selfId, reap ? 'reap' : ''], { timeoutMs: 10000 })
+  if (r.exitCode !== 0) throw new Error(r.stderr.slice(-200))
+  return JSON.parse(r.stdout)
+}
+
+async function refresh($: any) {
+  try {
+    const got = await scan($, true)
+    const order = { busy: 0, idle: 1, closed: 2 }
+    got.list.sort(
+      (a, b) =>
+        Number(b.isSelf) - Number(a.isSelf) || order[a.status] - order[b.status] || b.updatedAt - a.updatedAt,
+    )
+    await update($, sessions, () => got.list)
+    await update($, inTmux, () => got.inTmux)
+    await lookOnce($, got.inTmux)
+    await update($, sidebar, () => got.hasSidebar)
+    if (got.hasSidebar) await $.ui.close({ id: PANE })
+    await update($, error, () => '')
+  } catch {
+    await update($, error, () => 'Não consegui ler as sessões (python3 no PATH?)')
+  }
+}
+
+// Abriu uma conversa que já está viva em outro processo (--continue, --resume
+// repetido)? Só logo depois de abrir, nunca num reload do mod:
+// - cópia antiga trabalhando: esta cede, vai para ela e se encerra;
+// - cópia antiga parada no tmux, sem ninguém olhando: esta fica (leu o histórico
+//   inteiro, é a mais atual) e encerra a antiga;
+// - cópia antiga num terminal comum ou sendo vista: só avisa.
+async function guard($: any) {
+  let got: Scan
+  try {
+    got = await scan($)
+  } catch {
+    return
+  }
+  const selfId: string = await $.session.id()
+  const now: number = await $.clock.now()
+  const mine = got.list.find(s => s.id === selfId && s.status !== 'closed')
+  if (!mine || !got.selfPid) return
+  const me = mine.peers.find(p => p.pid === got.selfPid)
+  const myStart = me?.startedAt || now
+  if (now - myStart > 60000) return
+  const older = mine.peers.filter(p => p.pid !== got.selfPid && (p.startedAt || 0) < myStart)
+  if (older.length === 0) return
+
+  const working = older.find(p => p.status === 'busy' && p.tmux)
+  if (working) {
+    if (got.inTmux && got.selfTmux) {
+      $.ui.toast(`Esta conversa está trabalhando em ${working.tmux}: indo para lá`)
+      await $.process.run(['tmux', 'switch-client', '-t', `=${working.tmux}`])
+      await $.process.run(['tmux', 'kill-session', '-t', `=${got.selfTmux}`])
+      return
+    }
+    // num terminal comum, fechar esta janela some com a sua tela: só avisa
+    $.ui.toast(`Esta conversa já está trabalhando em ${working.tmux}: vá por lá pelo painel e feche esta com /exit`)
+    return
+  }
+  for (const p of older) {
+    if (p.tmux && !p.attached && !p.isHost && p.status !== 'busy') {
+      await $.process.run(['tmux', 'kill-session', '-t', `=${p.tmux}`])
+      $.ui.toast(`Fechei a cópia antiga desta conversa (${p.tmux})`)
+    } else {
+      $.ui.toast(`Esta conversa também está aberta no ${p.tmux || p.tty || 'outro terminal'}: feche uma das duas`)
+    }
+  }
+}
+
+// Visual do tmux para o fluxo de sessões: mouse para o painel, sem a barra
+// verde, e fechar uma sessão leva a tela para outra em vez de sair do terminal.
+// Instala (ou atualiza) a barra lateral e o comando cs que vêm em bin/ do mod.
+// Em outra máquina, basta instalar o mod: a primeira abertura do Claude põe tudo.
+async function installBin($: any) {
+  try {
+    const env = await $.process.hookEnv()
+    const root = env.CLAUDE_PLUGIN_ROOT
+    if (!root) return
+    const r = await $.process.run(['python3', '-I', `${root}/bin/install.py`], { timeoutMs: 15000 })
+    for (const line of r.stdout.split('\n').filter(Boolean)) $.ui.toast(`Sessões: ${line}`)
+  } catch {
+    // sem python3 ou sem a pasta do mod: o painel de dentro do Claude segue funcionando
+  }
+}
+
+// põe a barra lateral (~/.local/share/cs/sidebar.py) nas sessões cc-* sem ela
+async function ensureSidebar($: any) {
+  const code =
+    "import os,runpy,sys;p=os.path.expanduser('~/.local/share/cs/sidebar.py');" +
+    "sys.argv=[p,'ensure'];os.path.exists(p) and runpy.run_path(p,run_name='__main__')"
+  await $.process.run(['python3', '-I', '-c', code], { timeoutMs: 10000 })
+}
+
+async function tmuxLook($: any) {
+  for (const [k, v] of [['mouse', 'on'], ['status', 'off'], ['detach-on-destroy', 'off']]) {
+    await $.process.run(['tmux', 'set-option', '-g', k, v])
+  }
+}
+
+// anda um quadro do spinner só enquanto alguma sessão trabalha
+async function spin($: any) {
+  const list = await read($, sessions)
+  if (list.some((s: Sess) => s.status === 'busy')) await update($, frame, n => (n + 1) % SPIN.length)
+}
+
+let looked = false
+async function lookOnce($: any, isInTmux: boolean) {
+  if (looked || !isInTmux) return
+  looked = true
+  await tmuxLook($)
+}
+
+async function hasTmux($: any) {
+  try {
+    return (await $.process.run(['tmux', '-V'])).exitCode === 0
+  } catch {
+    return false
+  }
+}
+
+function ago(ms: number, now: number) {
+  const s = Math.max(0, Math.floor((now - ms) / 1000))
+  if (s < 60) return 'agora'
+  if (s < 3600) return `${Math.floor(s / 60)}m`
+  if (s < 86400) return `${Math.floor(s / 3600)}h`
+  return `${Math.floor(s / 86400)}d`
+}
+
+function home(p: string) {
+  return p.replace(/^\/home\/[^/]+/, '~')
+}
+
+function oneLine(t: string) {
+  return t.replace(/\s+/g, ' ').trim()
+}
+
+function fit(t: string, n: number) {
+  return t.length <= n ? t : `${t.slice(0, Math.max(1, n - 1))}…`
+}
+
+export const register: Register = on => {
+  let cwd = '/'
+  // uma ação por vez: um clique duplo não pode retomar a mesma sessão duas vezes
+  let acting = false
+
+  on('session.start', async ($, e, next) => {
+    cwd = e.cwd
+    await $.command.register({ name: 'sessoes', description: 'Painel com todas as sessões do Claude Code da máquina' })
+    void installBin($)
+    // com a barra lateral do tmux (cs), o painel de dentro do Claude não abre
+    await refresh($)
+    if (!(await read($, sidebar))) void $.ui.open({ id: PANE, title: TITLE, columns: SIDE, backgroundColor: 'transparent' })
+    $.clock.every(4000, () => refresh($))
+    $.clock.every(140, () => spin($))
+    $.clock.after(2500, () => guard($))
+    return next(e)
+  })
+
+  on('command.run', { command: 'sessoes' }, async $ => {
+    await refresh($)
+    await $.ui.open({ id: PANE, title: TITLE, focus: true, columns: SIDE, backgroundColor: 'transparent' })
+    return { text: 'Painel de sessões aberto.' }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const list = await read($, sessions)
+    const tmuxHere = await read($, inTmux)
+    const err = await read($, error)
+    const armedId = await read($, armed)
+    const lastMsg = await read($, last)
+    const tick = await read($, frame)
+    const focused = e.props?.isFocused === true
+    const now = await $.clock.now()
+    const width = Math.max(24, (e.props?.bodyColumns ?? 48) - 2)
+    const inner = width - 4
+
+    const live = list.filter(s => s.status !== 'closed')
+    const closed = list.filter(s => s.status === 'closed')
+    const all = [...live, ...closed]
+    const pickedId = await read($, picked)
+    const cur = all.find(s => s.id === pickedId) ?? all.find(s => !s.isSelf) ?? all[0]
+    const idx = cur ? all.indexOf(cur) : -1
+
+    const busy = live.filter(s => s.status === 'busy').length
+    const idle = live.length - busy
+
+    // ── ações ────────────────────────────────────────────────────────────
+    const say = (m: string) => update($, last, () => m)
+
+    const act = (fn: () => Promise<unknown>) => async () => {
+      if (acting) return
+      acting = true
+      try {
+        await fn()
+      } catch (x) {
+        const msg = String((x as Error)?.message ?? x).slice(0, 120)
+        await say(`✗ ${msg}`)
+      } finally {
+        acting = false
+      }
+      await update($, armed, () => '')
+      await refresh($)
+    }
+
+    // Dentro do tmux, troca o cliente de sessão (instantâneo, sem aninhar).
+    // Fora dele, entrega o terminal ao tmux attach; ctrl+b d volta.
+    const enter = async (name: string) => {
+      if (tmuxHere) {
+        await say(`→ ${name}`)
+        const r = await $.process.run(['tmux', 'switch-client', '-t', name])
+        if (r.exitCode !== 0) throw new Error(r.stderr.trim() || 'tmux switch-client falhou')
+        return
+      }
+      await say(`→ entrando em ${name}  (ctrl+b d volta)`)
+      const r = await $.process.run(['tmux', 'attach-session', '-t', name], { terminal: true })
+      await say(r.exitCode === 0 ? `✓ voltou de ${name}, que segue rodando` : `✗ tmux attach saiu com ${r.exitCode}`)
+    }
+    // Retoma com nome fixo por sessão: o tmux recusa um segundo new-session com o
+    // mesmo nome, então dois cliques (ou duas janelas) caem na mesma sessão.
+    const resume = async (s: Sess) => {
+      const name = `cc-${s.id.slice(0, 8)}`
+      if ((await $.process.run(['tmux', 'has-session', '-t', `=${name}`])).exitCode === 0) return enter(name)
+      const other = await $.process.run(['pgrep', '-f', '--', `--resume ${s.id}`])
+      if (other.exitCode === 0) throw new Error('essa sessão já está sendo aberta em outro lugar; espere uns segundos')
+      const r = await $.process.run(['tmux', 'new-session', '-d', '-s', name, '-c', s.cwd || cwd, 'claude', '--resume', s.id])
+      if (r.exitCode !== 0 && !/duplicate session/.test(r.stderr)) throw new Error(r.stderr.trim() || 'tmux new-session falhou')
+      await tmuxLook($)
+      await ensureSidebar($)
+      return enter(name)
+    }
+    const spawn = async (dir: string, args: string[]) => {
+      const name = `cc-${Math.floor((await $.clock.now()) / 1000)}`
+      const r = await $.process.run(['tmux', 'new-session', '-d', '-s', name, '-c', dir || cwd, 'claude', ...args])
+      if (r.exitCode !== 0) throw new Error(r.stderr.trim() || 'tmux new-session falhou')
+      await tmuxLook($)
+      await ensureSidebar($)
+      return name
+    }
+    // Sessão de terminal comum: encerra o processo de lá (o histórico já está
+    // salvo), espera sair e retoma a mesma sessão no tmux.
+    const bringHere = async (s: Sess) => {
+      const me = s.peers.find(p => p.pid === s.pid)
+      if (me?.isHost) {
+        const inTmux = s.peers.find(p => p.tmux)
+        if (inTmux) return enter(inTmux.tmux)
+        throw new Error(`${s.tty || 'essa janela'} segura sua tela: feche lá com /exit`)
+      }
+      const comm = await $.process.run(['ps', '-o', 'comm=', '-p', String(s.pid)])
+      if (comm.stdout.trim() !== 'claude') throw new Error('o processo da sessão já não existe')
+      await say(`→ trazendo do ${s.tty || 'outro terminal'}…`)
+      await $.process.run(['kill', '-TERM', String(s.pid)])
+      for (let i = 0; i < 20; i++) {
+        await $.clock.sleep(250)
+        if ((await $.process.run(['kill', '-0', String(s.pid)])).exitCode !== 0) break
+        if (i === 19) await $.process.run(['kill', '-KILL', String(s.pid)])
+      }
+      await resume(s)
+    }
+
+    const go = (s: Sess | undefined) => async () => {
+      if (!s) return
+      await update($, picked, () => s.id)
+      if (s.isSelf) return say('você já está nesta sessão')
+      const isTerminal = !s.tmux && s.status !== 'closed'
+      if (isTerminal && s.status === 'busy' && armedId !== `move:${s.id}`) {
+        await update($, armed, () => `move:${s.id}`)
+        return
+      }
+      return act(async () => {
+        if (!(await hasTmux($))) throw new Error('instale o tmux: sudo apt install tmux')
+        // olha de novo: a sessão pode ter mudado desde o último retrato
+        const fresh = (await scan($)).list.find(x => x.id === s.id)
+        if (fresh?.isSelf) return say('você já está nesta sessão')
+        if (fresh && fresh.status !== 'closed') {
+          if (fresh.tmux) return enter(fresh.tmux)
+          return bringHere(fresh)
+        }
+        return resume(s)
+      })()
+    }
+    const create = act(async () => {
+      if (!(await hasTmux($))) throw new Error('instale o tmux: sudo apt install tmux')
+      await enter(await spawn(cwd, []))
+    })
+    const kill = async () => {
+      if (!cur || cur.isSelf) return say('não encerro a sessão desta janela')
+      if (!cur.tmux) return say('só encerro daqui sessões em segundo plano')
+      if (cur.peers.some(p => p.isHost)) return say('essa sessão segura uma janela aberta; feche ela lá com /exit')
+      if (armedId !== cur.id) return update($, armed, () => cur.id)
+      const name = cur.tmux
+      return act(async () => {
+        await $.process.run(['tmux', 'kill-session', '-t', name])
+        await say(`✓ ${name} encerrada`)
+      })()
+    }
+    const move = (d: number) => () => {
+      const nxt = all[Math.max(0, Math.min(all.length - 1, idx + d))]
+      return Promise.all([update($, picked, () => nxt?.id ?? ''), update($, armed, () => '')])
+    }
+
+    // ── peças ────────────────────────────────────────────────────────────
+    const spinner = SPIN[tick % SPIN.length]
+    const look = (s: Sess) =>
+      s.status === 'busy'
+        ? { icon: spinner, color: 'claude', word: 'trabalhando' }
+        : s.status === 'idle'
+          ? { icon: '●', color: s.isSelf ? 'claude' : 'success', word: s.isSelf ? 'aqui' : 'esperando' }
+          : { icon: '○', color: 'inactive', word: '' }
+    const where = (s: Sess) => (s.isSelf ? '' : s.tmux ? s.tmux.replace(/^cc-/, '') : s.tty)
+
+    // A borda é só da sessão em que você está; a seleção (teclado) só aparece
+    // com o painel em foco, como um ❯ discreto.
+    const Card = (s: Sess) => {
+      const l = look(s)
+      const marked = focused && s.id === cur?.id
+      const age = ago(s.updatedAt, now)
+      const room = inner - age.length - 3
+      const title = fit(oneLine(s.title || s.name || s.id.slice(0, 8)), room)
+      const meta = [l.word, where(s), home(s.cwd).split('/').slice(-2).join('/')].filter(Boolean).join(' · ')
+      return (
+        <Box
+          key={`card-${s.id}`}
+          flexDirection="column"
+          borderStyle={s.isSelf ? 'round' : undefined}
+          borderColor="claude"
+          paddingX={1}
+          marginX={s.isSelf ? 0 : 1}
+          width={s.isSelf ? width : width - 2}
+        >
+          <Box justifyContent="space-between">
+            <Button key={`card-${s.id}`} onPress={go(s)} plain>
+              <Text color={marked ? 'claude' : l.color}>{marked ? '❯' : l.icon} </Text>
+              <Text bold={s.isSelf || marked} color={s.isSelf || marked ? 'text' : undefined}>
+                {title}
+              </Text>
+            </Button>
+            <Text color="subtle">{age}</Text>
+          </Box>
+          <Button key={`meta-${s.id}`} onPress={go(s)} plain>
+            <Text color="subtle">{'  '}</Text>
+            <Text color={l.color} dimColor={s.status !== 'busy'}>
+              {fit(meta, inner - 2)}
+            </Text>
+          </Button>
+          {s.prompt !== '' && (
+            <Button key={`prompt-${s.id}`} onPress={go(s)} plain>
+              <Text color="inactive" italic>
+                {'  '}
+                {fit(oneLine(s.prompt), inner - 2)}
+              </Text>
+            </Button>
+          )}
+          {s.isEmpty && s.tmux !== '' && !s.isSelf && (
+            <Text color="inactive" italic>
+              {'  '}vazia · fecha sozinha em 10 min
+            </Text>
+          )}
+          {s.copies > 1 && <Text color="warning">{'  '}⚠ aberta {s.copies}× ao mesmo tempo</Text>}
+          {armedId === `move:${s.id}` && (
+            <Text color="warning">{'  '}trabalhando: clique de novo para trazer</Text>
+          )}
+          {armedId === s.id && <Text color="error">{'  '}x de novo encerra</Text>}
+        </Box>
+      )
+    }
+
+    const Row = (s: Sess) => {
+      const marked = focused && s.id === cur?.id
+      const age = ago(s.updatedAt, now)
+      const title = fit(oneLine(s.title || s.prompt || s.id.slice(0, 8)), width - age.length - 7)
+      return (
+        <Box key={`row-${s.id}`} justifyContent="space-between" width={width - 2} marginX={1} paddingX={1}>
+          <Button key={`row-${s.id}`} onPress={go(s)} plain>
+            <Text color={marked ? 'claude' : 'inactive'}>{marked ? '❯ ' : '○ '}</Text>
+            <Text color={marked ? 'text' : 'inactive'}>{title}</Text>
+          </Button>
+          <Text color="subtle">{age}</Text>
+        </Box>
+      )
+    }
+
+    const Section = (label: string) => (
+      <Box marginTop={1} paddingX={2}>
+        <Text color="subtle">{label}</Text>
+      </Box>
+    )
+
+    const Key = (k: string, label: string, hotkey: string, fn: () => unknown) => (
+      <Button key={`key-${hotkey}`} hotkey={hotkey} onPress={fn} plain>
+        <Text color="subtle">{k}</Text>
+        <Text color="inactive"> {label}</Text>
+      </Button>
+    )
+
+    // ── tela ─────────────────────────────────────────────────────────────
+    const isError = lastMsg.startsWith('✗')
+    return (
+      <Box flexDirection="column">
+        <Box justifyContent="space-between" paddingX={1} width={width}>
+          <Text>
+            <Text color="claude">{busy > 0 ? spinner : '✻'} </Text>
+            <Text bold>Sessões</Text>
+          </Text>
+          <Text color="subtle">
+            {busy > 0 ? `${busy} trabalhando · ` : ''}
+            {idle} abertas
+          </Text>
+        </Box>
+
+        {err !== '' && (
+          <Box paddingX={2} marginTop={1}>
+            <Text color="error">{fit(err, width - 4)}</Text>
+          </Box>
+        )}
+
+        <Box marginTop={1} />
+        {live.length === 0 && (
+          <Box paddingX={2}>
+            <Text color="inactive">nenhuma sessão aberta</Text>
+          </Box>
+        )}
+        {live.map(Card)}
+
+        {closed.length > 0 && Section('recentes')}
+        {closed.map(Row)}
+
+        {(isError || (focused && lastMsg !== '')) && (
+          <Box paddingX={2} marginTop={1}>
+            <Text color={isError ? 'error' : 'inactive'}>{fit(lastMsg, width - 4)}</Text>
+          </Box>
+        )}
+
+        <Box marginTop={1} paddingX={2} width={width}>
+          {focused ? (
+            <Box columnGap={2} flexWrap="wrap">
+              {Key('o', 'abrir', 'o', go(cur))}
+              {Key('n', 'nova', 'n', create)}
+              {Key('x', 'fechar', 'x', kill)}
+              {Key('j/k', 'mover', 'j', move(1))}
+              {Key('', '', 'k', move(-1))}
+              {Key('r', '', 'r', () => refresh($))}
+            </Box>
+          ) : (
+            <Text color="subtle">{tmuxHere ? 'ctrl+x tab · atalhos' : 'abra com cs para trocar sem cobrir a janela'}</Text>
+          )}
+        </Box>
+      </Box>
+    )
+  })
+}
