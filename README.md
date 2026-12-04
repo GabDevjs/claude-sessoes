@@ -81,6 +81,21 @@ alias claude=cs
 Subcomandos (`claude plugin …`, `claude mcp …`), `-p`, `--version` e saída
 sem terminal passam direto para o `claude`.
 
+### Tela pequena (celular, Termius)
+
+A barra acerta a própria largura pelo tamanho da janela, a cada segundo (cada tela
+que entra no tmux muda a janela, e as divisões não voltam sozinhas):
+
+| janela | barra |
+|---|---|
+| ≥ 120 colunas | completa, 40 |
+| 96–119 | completa, 30 |
+| 44–95 | trilho de 6 colunas: um ícone por sessão; tocar entra, tocar no `✻` abre a lista |
+| < 44 | some; o Claude fica em tela cheia e uma linha embaixo resume (`✻ 6 sessões · ? 1 pedindo`); tocar nela abre a lista |
+
+A lista em tela cheia tem os mesmos cartões da barra, rola com a roda (ou
+deslizando) e com `j`/`k`, entra na sessão com um toque e fecha com `esc`.
+
 ### Sessão por card
 
 ```

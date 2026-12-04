@@ -40,6 +40,18 @@ import time
 H = os.path.expanduser('~/.claude')
 SELF = os.path.abspath(__file__)
 WIDTH = 40
+RAIL = 6  # trilho: só os ícones das sessões, para janela estreita (celular, Termius)
+
+
+def target_width(win):
+    """Largura da barra para uma janela de `win` colunas (0 = esconder)."""
+    if win >= 120:
+        return WIDTH
+    if win >= 96:
+        return 30
+    if win >= 44:
+        return RAIL
+    return 0
 # A barra desenha a própria divisória, com folga dos dois lados:
 #   texto · 2 de folga · │ · 1 em branco · borda do tmux (em branco) · Claude
 PAD = 2
@@ -76,6 +88,14 @@ def look():
         # ↑ volta para a sessão de onde você veio
         k = mod + '-Up'
         tmux('bind-key', '-n', k, 'if-shell', '-F', '#{m:cc-*,#{session_name}}', 'switch-client -l', 'send-keys ' + k)
+    # tela pequena: a barra some e fica uma linha embaixo; um toque nela abre a lista
+    tmux('bind-key', '-n', 'MouseDown1Status', 'if-shell', '-F', '#{m:cc-*,#{session_name}}',
+         list_popup_cmd(), 'select-window -t =')
+
+
+def list_popup_cmd():
+    return ("display-popup -E -w 100%% -h 100%% -B \"python3 -I '%s' list '#{session_name}' '#{client_name}'\""
+            % SELF)
 
 
 def mark_seen(name):
@@ -132,8 +152,7 @@ def ensure():
     for line in r.stdout.splitlines():
         name, _, side = line.partition('\t')
         if name.startswith('cc-') and side:
-            blank_border(side)
-            tmux('resize-pane', '-t', side, '-x', str(WIDTH))
+            blank_border(side)  # a largura, a própria barra acerta pelo tamanho da janela
         if not name.startswith('cc-') or side:
             continue
         panes = tmux('list-panes', '-t', '=' + name, '-F', '#{pane_id}\t#{pane_current_command}\t#{pane_current_path}').stdout
@@ -1053,9 +1072,17 @@ def fit(t, n):
 
 
 class Sidebar:
-    def __init__(self, scr):
+    def __init__(self, scr, here=None, client=None):
         self.scr = scr
-        self.here = tmux('display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''), '#S').stdout.strip()
+        # na lista em tela cheia (popup) a sessão e a tela vêm de fora
+        self.popup, self.client, self.leave = bool(client), client, False
+        self.here = here or tmux('display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''), '#S').stdout.strip()
+        self.hidden = False  # janela pequena demais: Claude em tela cheia, linha de resumo embaixo
+        self.off = 0  # rolagem da lista (linhas)
+        self.view = None  # (topo, base) da área que rola, enquanto desenha a lista
+        self.follow = True  # a rolagem acompanha a seleção (a roda do mouse desliga)
+        self.scroll_area = None
+        self.status_text = ''
         self.items, self.hits = [], []
         self.cur = 0
         self.armed = ''
@@ -1103,6 +1130,10 @@ class Sidebar:
 
     def put(self, y, x, text, attr=0):
         h, w = self.scr.getmaxyx()
+        if self.view:  # dentro da lista: coordenada virtual, recortada na área que rola
+            y -= self.off
+            if not self.view[0] <= y < self.view[1]:
+                return
         if 0 <= y < h and x < w:
             try:
                 self.scr.addnstr(y, x, text, max(0, w - x - (1 if y == h - 1 else 0)), attr)
@@ -1218,9 +1249,14 @@ class Sidebar:
         scr = self.scr
         scr.erase()
         h, w = scr.getmaxyx()
-        for row in range(h):  # a divisória, com uma coluna em branco depois
-            self.put(row, w - EDGE, '│', C['line'])
-        w -= PAD + EDGE
+        if not self.popup and w < 20:
+            return self.draw_rail(h, w)
+        if not self.popup:
+            for row in range(h):  # a divisória, com uma coluna em branco depois
+                self.put(row, w - EDGE, '│', C['line'])
+            w -= PAD + EDGE
+        else:
+            w -= 1
         inner = w - 4
         now = time.time()
         spin = SPIN[int(now / 0.14) % len(SPIN)]
@@ -1269,6 +1305,9 @@ class Sidebar:
             y += 2
         else:
             y += 1
+        # daqui até o rodapé a lista rola
+        bottom = h - 1 - (1 if self.msg and now - self.msg_at < 5 else 0) - (2 if self.help else 0)
+        self.view = (y - 1, bottom)
 
         if not here:
             self.put(y, 3, fit('nada aberto em ' + self.ctx.replace(os.path.expanduser('~'), '~'), inner), C['inactive'])
@@ -1426,6 +1465,32 @@ class Sidebar:
                 self.hits.append((top, y + 1, i))
                 y += 1
 
+        # ── rolagem: acompanha a seleção, limita e mostra o que ficou fora
+        top_v, bot_v = self.view
+        self.view = None
+        self.scroll_area = (top_v, bot_v)
+        span = bot_v - top_v
+        total = y
+        cur_hit = next(((a, b) for a, b, i in self.hits if i == self.cur), None)
+        off = self.off
+        if self.follow and cur_hit:
+            if cur_hit[0] - off < top_v:
+                off = cur_hit[0] - top_v
+            elif cur_hit[1] - off > bot_v:
+                off = cur_hit[1] - bot_v
+        off = max(0, min(off, total - top_v - span))
+        if off != self.off and not getattr(self, '_redraw', False):
+            self.off = off
+            self._redraw = True
+            try:
+                return self.draw()
+            finally:
+                self._redraw = False
+        if self.off > 0:
+            self.put(top_v - 1 if top_v > 3 else 2, w - 7, ' ▲ mais', C['claude'])
+        if total - self.off > bot_v:
+            self.put(bot_v - 1, w - 7, ' ▼ mais', C['claude'] | curses.A_BOLD)
+
         # ── rodapé
         if self.msg and now - self.msg_at < 5:
             self.put(h - (4 if self.help else 3), 2, fit(self.msg, inner), C['error'] if self.msg.startswith('✗') else C['inactive'])
@@ -1436,8 +1501,111 @@ class Sidebar:
         else:
             self.put(h - 1, 2, '?', C['claude'])
             self.put(h - 1, 4, 'atalhos', C['subtle'])
+            if self.popup:
+                self.put(h - 1, 14, 'esc fecha', C['subtle'])
         scr.noutrefresh()
         curses.doupdate()
+
+    def draw_rail(self, h, w):
+        """Janela estreita: uma coluna de ícones, um por sessão aberta. Tocar num
+        ícone entra; tocar no ✻ do topo abre a lista inteira em tela cheia."""
+        now = time.time()
+        spin = SPIN[int(now / 0.14) % len(SPIN)]
+        blink = int(now * 3) % 2
+        for row in range(h):
+            self.put(row, w - EDGE, '│', C['line'])
+        self.hits, self.acts, self.xhits = [], [], []
+        self.scroll_area = None
+        live = [s for s in self.items if s['status'] != 'closed']
+        busy = any(s['status'] == 'busy' for s in live)
+        self.put(0, 1, spin if busy else '✻', C['claude'] | curses.A_BOLD)
+        self.acts.append((0, 1, self.list_popup))
+        self.put(1, 1, '+', C['claude'] | curses.A_BOLD)
+        self.acts.append((1, 2, self.new))
+        self.put(2, 0, '─' * (w - EDGE), C['line'])
+        y = 3
+        for s in live:
+            if y >= h - 1:
+                self.put(h - 1, 1, '…', C['subtle'])
+                break
+            i = self.items.index(s)
+            icon, color, word, bar = self.state(s, spin, blink)
+            sel = self.focused and i == self.cur
+            self.put(y, 0, '▌' if s['isSelf'] else '▎', C['claude'] if s['isSelf'] else bar)
+            self.put(y, 1, '❯' if sel else icon, (C['claude'] if sel else color) | curses.A_BOLD)
+            self.hits.append((y, y + 1, i))
+            y += 1
+        self.scr.noutrefresh()
+        curses.doupdate()
+
+    def list_popup(self):
+        client = self.client or my_client(self.here)
+        if client:
+            subprocess.Popen(['tmux', 'display-popup', '-c', client, '-E', '-w', '100%', '-h', '100%', '-B',
+                              "python3 -I '%s' list '%s' '%s'" % (SELF, self.here, client)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def fit_size(self):
+        """Acerta a largura da barra ao tamanho da janela (cada tela que entra no
+        tmux muda a janela, e as divisões não voltam sozinhas) e esconde a barra
+        quando não cabe. Devolve se alguém está vendo a sessão."""
+        pane = os.environ.get('TMUX_PANE', '')
+        f = tmux('display-message', '-p', '-t', pane, '#{window_width}\t#{pane_width}\t#{window_zoomed_flag}'
+                 '\t#{pane_active}\t#{session_attached}').stdout.strip().split('\t')
+        if len(f) < 5 or not f[0].isdigit():
+            return True
+        win, mine, zoomed = int(f[0]), int(f[1] or 0), f[2] == '1'
+        self.focused = f[3] == '1'
+        want = target_width(win)
+        claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
+        if want == 0:
+            if not zoomed and claude:
+                tmux('resize-pane', '-Z', '-t', claude)
+            self.hidden = True
+        else:
+            if self.hidden:
+                self.hidden = False
+                self.set_status('')
+                if zoomed and claude:
+                    tmux('resize-pane', '-Z', '-t', claude)
+                    zoomed = False
+            if mine != want and not zoomed:
+                tmux('resize-pane', '-t', pane, '-x', str(want))
+        return f[4] not in ('', '0')
+
+    def set_status(self, text):
+        """A linha de baixo da sessão quando a barra está escondida ('' tira)."""
+        if text == self.status_text:
+            return
+        self.status_text = text
+        t = '=' + self.here + ':'
+        if not text:
+            for o in ('status', 'status-left', 'status-left-length', 'status-right', 'status-style'):
+                tmux('set-option', '-u', '-t', t, o)
+            for o in ('window-status-format', 'window-status-current-format'):
+                tmux('set-option', '-u', '-w', '-t', t, o)
+            return
+        tmux('set-option', '-t', t, 'status', 'on')
+        tmux('set-option', '-t', t, 'status-style', 'bg=colour235,fg=colour250')
+        tmux('set-option', '-t', t, 'status-left-length', '200')
+        tmux('set-option', '-t', t, 'status-left', text.replace('#', '##'))
+        tmux('set-option', '-t', t, 'status-right', '')
+        for o in ('window-status-format', 'window-status-current-format'):
+            tmux('set-option', '-w', '-t', t, o, '')
+
+    def summary(self):
+        live = [s for s in self.items if s['status'] != 'closed']
+        asks = sum(1 for s in live if s.get('asking') and not s['isSelf'])
+        busy = sum(1 for s in live if s['status'] == 'busy')
+        parts = [' ✻ %d sessões' % len(live)]
+        if asks:
+            parts.append('? %d pedindo' % asks)
+        if self.done:
+            parts.append('✓ %d' % len(self.done))
+        if busy:
+            parts.append('✶ %d' % busy)
+        parts.append('toque aqui: lista')
+        return '  ·  '.join(parts)
 
     # ações com a mesma regra do mod
     def open(self, i):
@@ -1449,8 +1617,13 @@ class Sidebar:
             claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
             if claude:
                 tmux('select-pane', '-t', claude)
+            self.leave = self.popup
             return
         try:
+            if self.popup and s['tmux']:  # na lista em tela cheia: entra e fecha
+                enter(s['tmux'], self.here, self.client)
+                self.leave = True
+                return
             if s.get('asking') and s['tmux']:
                 # pedindo algo: responde por cima, sem trocar de sessão (↵ lá dentro entra)
                 client = my_client(self.here)
@@ -1646,26 +1819,39 @@ class Sidebar:
         while True:
             # foco e "alguém olhando" uma vez por segundo, não a cada quadro: com uma
             # barra por sessão, perguntar ao tmux a cada 140 ms pesa na máquina toda
-            if time.time() - seen_check > 1:
+            if self.leave:
+                return
+            if self.popup:
+                self.focused = True
+            elif time.time() - seen_check > 1:
                 seen_check = time.time()
-                st = tmux('display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''),
-                          '#{pane_active}\t#{session_attached}').stdout.strip().split('\t')
-                self.focused = st[0] == '1'
-                watched = len(st) > 1 and st[1] not in ('', '0')
+                watched = self.fit_size()
                 # ninguém vendo: sem animação, acorda a cada 1,5 s
                 self.scr.timeout(140 if watched else 1500)
             if time.time() - self.last_scan > 2:
                 self.refresh_data()
+                if self.hidden:
+                    self.set_status(self.summary())
             self.draw()
             k = self.scr.getch()
             if k == -1:
                 continue
+            if self.popup and k in (27, ord('q')) and not self.picker:
+                return
             if k == curses.KEY_MOUSE:
                 try:
                     _, mx, my, _, bstate = curses.getmouse()
                 except curses.error:
                     continue
+                if bstate & curses.BUTTON4_PRESSED:  # roda / deslizar: rola sem mexer na seleção
+                    self.off, self.follow = max(0, self.off - 3), False
+                    continue
+                if bstate & getattr(curses, 'BUTTON5_PRESSED', 0):
+                    self.off, self.follow = self.off + 3, False
+                    continue
                 if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    if self.scroll_area and self.scroll_area[0] <= my < self.scroll_area[1]:
+                        my += self.off  # a lista guarda as linhas sem a rolagem
                     xb = next((fn for yy, x0, x1, fn in self.xhits if yy == my and x0 <= mx < x1), None)
                     if xb:
                         xb()
@@ -1694,10 +1880,10 @@ class Sidebar:
                 continue
             if k in (ord('j'), curses.KEY_DOWN):
                 self.cur = min(len(self.items) - 1, self.cur + 1)
-                self.armed = ''
+                self.armed, self.follow = '', True
             elif k in (ord('k'), curses.KEY_UP):
                 self.cur = max(0, self.cur - 1)
-                self.armed = ''
+                self.armed, self.follow = '', True
             elif k in (10, 13, curses.KEY_ENTER, ord('o')):
                 self.open(self.cur)
             elif k == ord('n'):
@@ -1848,6 +2034,9 @@ def main():
         return
     if len(sys.argv) > 1 and sys.argv[1] == 'last':
         print(last())
+        return
+    if len(sys.argv) > 3 and sys.argv[1] == 'list':
+        curses.wrapper(lambda scr: Sidebar(scr, sys.argv[2], sys.argv[3]).run())
         return
     if len(sys.argv) > 1 and sys.argv[1] == 'ensure':
         ensure()
