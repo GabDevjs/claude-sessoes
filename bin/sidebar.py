@@ -1083,6 +1083,8 @@ class Sidebar:
         self.follow = True  # a rolagem acompanha a seleção (a roda do mouse desliga)
         self.scroll_area = None
         self.status_text = ''
+        self.lock = threading.RLock()  # o fio de fundo troca os dados; o desenho e as teclas leem
+        self.watched = True
         self.items, self.hits = [], []
         self.cur = 0
         self.armed = ''
@@ -1157,13 +1159,30 @@ class Sidebar:
             return 'pulse' if int(time.time() * 3) % 2 else 'on'
         return 'on'
 
-    def refresh_data(self):
+    def gather(self):
+        """A parte lenta da atualização (processos, tmux, arquivos), sem mexer no
+        estado da barra: roda no fio de fundo, longe da animação."""
         if not self.ctx:
             self.ctx = self.context()
+        got = scan(self.ctx)
+        # alguém está vendo esta sessão: marca como vista
+        if tmux('display-message', '-p', '-t', '=' + self.here + ':', '#{session_attached}').stdout.strip() not in ('', '0'):
+            mark_seen(self.here)
+        # o Claude desta sessão saiu: a barra encerra a sessão junto
+        claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
+        panes = tmux('list-panes', '-a', '-F', '#{pane_id}')
+        gone = bool(claude) and panes.returncode == 0 and claude not in panes.stdout.split() and not self.popup
+        return got, gone
+
+    def refresh_data(self, gathered=None):
         try:
-            got = scan(self.ctx)
+            got, gone = gathered or self.gather()
         except Exception as e:  # noqa
             self.say('✗ ' + str(e)[:60])
+            return
+        if gone:
+            tmux('kill-session', '-t', '=' + self.here)
+            self.leave = True
             return
         moved = False
         for s in got:
@@ -1204,9 +1223,6 @@ class Sidebar:
         # "não visto" vem do tmux (@cs-seen): igual em todas as barras e no alt+↓
         self.done = {s['id']: s['since'] for s in got if s.get('unread') and not s['isSelf']}
         self.prev = {s['id']: s['status'] for s in got}
-        # alguém está vendo esta sessão: marca como vista
-        if tmux('display-message', '-p', '-t', '=' + self.here + ':', '#{session_attached}').stdout.strip() not in ('', '0'):
-            mark_seen(self.here)
         keep = self.items[self.cur]['id'] if 0 <= self.cur < len(self.items) else None
         self.items = got
         ids = [s['id'] for s in got]
@@ -1214,12 +1230,27 @@ class Sidebar:
             self.cur = ids.index(keep)
         self.cur = min(self.cur, max(0, len(got) - 1))
         self.last_scan = 0.0 if moved else time.time()  # pasta mudou: recentes dela já no próximo ciclo
-        # o Claude desta sessão saiu: a barra encerra a sessão junto
-        claude = tmux('show-options', '-t', '=' + self.here + ':', '-v', '@cs-claude').stdout.strip()
-        panes = tmux('list-panes', '-a', '-F', '#{pane_id}')
-        if claude and panes.returncode == 0 and claude not in panes.stdout.split():
-            tmux('kill-session', '-t', '=' + self.here)
-            sys.exit(0)
+
+    def feeder(self):
+        """Fio de fundo: tamanho da janela a cada 1 s e dados a cada 2 s. Com a
+        máquina carregada, abrir cada processo do tmux pode levar centenas de ms;
+        aqui isso não congela a animação, que só espera o instante de trocar a lista."""
+        last_fit = 0.0
+        while not self.leave:
+            try:
+                now = time.time()
+                if not self.popup and now - last_fit > 1:
+                    last_fit = now
+                    self.watched = self.fit_size()
+                if now - self.last_scan > 2:
+                    g = self.gather()
+                    with self.lock:
+                        self.refresh_data(g)
+                    if self.hidden:
+                        self.set_status(self.summary())
+            except Exception:  # noqa
+                self.last_scan = time.time()
+            time.sleep(0.2)
 
     def state(self, s, spin, blink):
         """(ícone, cor, palavra, cor da faixa) de uma sessão viva."""
@@ -1815,27 +1846,30 @@ class Sidebar:
         self.scr.keypad(True)
         colors()
         self.refresh_data()
-        seen_check = 0
+        # os dados e o tamanho chegam por um fio de fundo; este laço só desenha e
+        # responde às teclas, então a animação não para quando a máquina pesa
+        threading.Thread(target=self.feeder, daemon=True).start()
+        held, tick = False, None
         while True:
-            # foco e "alguém olhando" uma vez por segundo, não a cada quadro: com uma
-            # barra por sessão, perguntar ao tmux a cada 140 ms pesa na máquina toda
+            if held:
+                self.lock.release()
+                held = False
             if self.leave:
                 return
             if self.popup:
                 self.focused = True
-            elif time.time() - seen_check > 1:
-                seen_check = time.time()
-                watched = self.fit_size()
-                # ninguém vendo: sem animação, acorda a cada 1,5 s
-                self.scr.timeout(140 if watched else 1500)
-            if time.time() - self.last_scan > 2:
-                self.refresh_data()
-                if self.hidden:
-                    self.set_status(self.summary())
-            self.draw()
+            # ninguém vendo: sem animação, acorda a cada 1,5 s
+            t = 140 if (self.popup or self.watched) else 1500
+            if t != tick:
+                tick = t
+                self.scr.timeout(t)
+            with self.lock:
+                self.draw()
             k = self.scr.getch()
             if k == -1:
                 continue
+            self.lock.acquire()  # a tecla age sobre a lista: o fio de fundo espera
+            held = True
             if self.popup and k in (27, ord('q')) and not self.picker:
                 return
             if k == curses.KEY_MOUSE:
