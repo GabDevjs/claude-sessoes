@@ -210,7 +210,7 @@ for epid, d in raw.items():
     except Exception:
         ask = ''
     s = dict(id=sid, pid=pid, name=d.get('name', ''), title='', prompt='', cwd=cwd,
-        status='busy' if d.get('status') == 'busy' else 'idle',
+        status='busy' if d.get('status') in ('busy', 'shell') else 'idle',
         updatedAt=d.get('updatedAt') or d.get('startedAt') or 0,
         tmux=(d.get('tmux') or '').split(':')[0], tty=tty, isSelf=me, copies=1,
         startedAt=d.get('startedAt') or 0, asking=ask)
@@ -226,6 +226,17 @@ for epid, d in raw.items():
         s['isSelf'] = s['isSelf'] or old['isSelf']
     by[sid] = s
 out = list(by.values())
+# comandos do Bash ainda rodando (shells do snapshot) abaixo de cada processo
+kids = {}
+for dd in os.listdir('/proc'):
+    if not dd.isdigit(): continue
+    try:
+        if b'shell-snapshots/snapshot-' not in open('/proc/%s/cmdline' % dd, 'rb').read(600): continue
+    except Exception: continue
+    q = parent(int(dd))
+    for _ in range(4):
+        if q <= 1: break
+        kids[q] = kids.get(q, 0) + 1; q = parent(q)
 for s in out:
     if s['isSelf']: self_pid = s['pid']  # a janela desta conversa
 keep = []
@@ -233,6 +244,13 @@ for s in out:
     s['peers'] = peers.get(s['id'], [])
     s['title'], s['prompt'] = tail_meta(jsonl_for(s['cwd'], s['id']))
     s['doing'], s['doingAt'], s['activeAt'] = activity(jsonl_for(s['cwd'], s['id']))
+    # a conversa respondeu, mas subagentes ou comandos seguem em segundo plano: não terminou
+    if s['status'] == 'idle':
+        jp = jsonl_for(s['cwd'], s['id'])
+        live = sum(1 for x in glob.glob(os.path.join(jp[:-6], 'subagents', '*.jsonl'))
+                   if time.time() - os.path.getmtime(x) < 120)
+        if live or any(kids.get(p['pid']) for p in s['peers']):
+            s['status'] = 'busy'
     s['isEmpty'] = not s['title'] and not s['prompt']
     # sessão vazia em segundo plano, ociosa e sem ninguém olhando há 10 min: encerra
     if (reap and s['isEmpty'] and s['tmux'] and not s['isSelf'] and s['status'] == 'idle'
@@ -379,6 +397,8 @@ let prevStatus: Record<string, string> | null = null
 let prevAsking: Record<string, string> = {}
 // o que esta sessão espera agora ('' = nada)
 let myWait = ''
+// já tentou pôr a barra do tmux nesta sessão (criada fora do cs, sem barra)
+let adopted = false
 
 async function refresh($: any) {
   try {
@@ -406,6 +426,12 @@ async function refresh($: any) {
     await update($, inTmux, () => got.inTmux)
     selfClient = got.selfClient ?? ''
     await lookOnce($, got.inTmux)
+    // sessão cc-* que não nasceu pelo cs (outra ferramenta, script): sem a barra do
+    // tmux, o painel daqui aparecia do lado direito. Põe a barra, uma vez.
+    if (got.inTmux && !got.hasSidebar && /^cc-/.test(got.selfTmux) && !adopted) {
+      adopted = true
+      await ensureSidebar($)
+    }
     await update($, sidebar, () => got.hasSidebar)
     if (got.hasSidebar) await $.ui.close({ id: PANE })
     await update($, error, () => '')

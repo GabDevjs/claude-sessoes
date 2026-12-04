@@ -723,6 +723,49 @@ def activity(path):
     return v
 
 
+AGENT_LIVE_S = 120  # subagente que escreveu há menos que isso ainda está trabalhando
+
+
+def live_agents(path):
+    """Quantos subagentes da conversa escreveram nos últimos AGENT_LIVE_S."""
+    now = time.time()
+    n = 0
+    for x in glob.glob(os.path.join(path[:-6], 'subagents', '*.jsonl')):
+        try:
+            if now - os.path.getmtime(x) < AGENT_LIVE_S:
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def shell_kids():
+    """pid → comandos do Bash ainda rodando abaixo dele. O Claude roda cada comando
+    num shell que carrega o snapshot (shell-snapshots/snapshot-…); um desses vivo
+    com a conversa parada é comando em segundo plano (dele ou de um subagente)."""
+    kids = {}
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return kids
+    for d in names:
+        if not d.isdigit():
+            continue
+        try:
+            with open('/proc/%s/cmdline' % d, 'rb') as f:
+                if b'shell-snapshots/snapshot-' not in f.read(600):
+                    continue
+        except OSError:
+            continue
+        q = parent(int(d))
+        for _ in range(4):  # o processo da conversa, ou a janela que hospeda o motor
+            if q <= 1:
+                break
+            kids[q] = kids.get(q, 0) + 1
+            q = parent(q)
+    return kids
+
+
 def meta(path):
     try:
         m = os.path.getmtime(path)
@@ -845,7 +888,7 @@ def scan(ctx='', recents=True):
             tty = os.readlink('/proc/%d/fd/0' % pid).replace('/dev/', '')
         except Exception:
             tty = ''
-        s = dict(id=sid, pid=pid, cwd=cwd, status='busy' if d.get('status') == 'busy' else 'idle',
+        s = dict(id=sid, pid=pid, cwd=cwd, status='busy' if d.get('status') == 'busy' else 'idle', raw=d.get('status'),
                  updatedAt=d.get('updatedAt') or d.get('startedAt') or 0, startedAt=d.get('startedAt') or 0,
                  since=d.get('statusUpdatedAt') or d.get('updatedAt') or 0,
                  tmux=(d.get('tmux') or '').split(':')[0], tty=tty, copies=1)
@@ -859,10 +902,20 @@ def scan(ctx='', recents=True):
                 s = old
         by[sid] = s
     out = list(by.values())
+    kids = shell_kids()
     for s in out:
         s['title'], s['prompt'] = meta(jsonl_for(s['cwd'], s['id']))
         s['doing'], s['doingAt'], s['activeAt'] = activity(jsonl_for(s['cwd'], s['id']))
         s['peers'] = peers.get(s['id'], [])
+        # a conversa respondeu, mas ainda há trabalho em segundo plano: não terminou
+        s['bg'] = ''
+        if s['status'] == 'idle':
+            shells = sum(kids.get(p['pid'], 0) for p in s['peers'])
+            agents = live_agents(jsonl_for(s['cwd'], s['id']))
+            if agents:
+                s['status'], s['bg'], s['agents'] = 'busy', 'agents', agents
+            elif s.get('raw') == 'shell' or shells:
+                s['status'], s['bg'] = 'busy', 'shell'
         s['seen'] = any(p['attached'] for p in s['peers'])
         s['asking'], s['askAt'] = asking(s['id'])
         c = card_opt.get(s['tmux'], '')
@@ -1259,7 +1312,12 @@ class Sidebar:
             a = C['warning'] | (curses.A_BOLD if blink else 0)
             return '?', a, s['asking'], a
         if s['status'] == 'busy':
-            return spin, C['claude'], 'trabalhando', C['claude']
+            word = 'trabalhando'
+            if s.get('bg') == 'shell':
+                word = 'comando rodando'
+            elif s.get('bg') == 'agents':
+                word = '%d agente%s rodando' % (s.get('agents', 1), 's' if s.get('agents', 1) > 1 else '')
+            return spin, C['claude'], word, C['claude']
         if s['isSelf']:
             return '●', C['claude'], 'aqui', C['claude']
         if fr:

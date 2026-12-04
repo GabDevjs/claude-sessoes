@@ -441,3 +441,20 @@ test('sessão trabalhando mostra o que está fazendo e avisa quando fica em sil�
   expect(await ui.find({ type: 'Text', text: /sem atividade há 15m/ })).toBeTruthy()
   await ui.unmount()
 })
+
+// ── sessão cc-* criada fora do cs ──────────────────────────────────────────
+test('numa sessão cc-* do tmux sem a barra, o mod põe a barra uma vez', async ($, on) => {
+  const calls: string[][] = []
+  const ensures = () => calls.filter(a => a[0] === 'python3' && a.join(' ').includes("'ensure'")).length
+  const ui = await mount($, on, calls, { inTmux: true })
+  expect(ensures()).toBe(1)
+  await ui.press({ key: 'key-r' })
+  expect(ensures()).toBe(1)
+  await ui.unmount()
+})
+
+test('fora do tmux, ou numa sessão que não é cc-*, não mexe no tmux', async ($, on) => {
+  const calls: string[][] = []
+  await mount($, on, calls, { scan: { inTmux: true, selfPid: 12, selfTmux: 'trabalho', hasSidebar: false, list: [] } })
+  expect(calls.some(a => a.join(' ').includes("'ensure'"))).toBe(false)
+})
