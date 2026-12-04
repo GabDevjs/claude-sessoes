@@ -15,7 +15,7 @@ nem deixar outra cópia aberta.
 - Retomar uma conversa nunca cria uma segunda cópia. Abrir de novo uma conversa
   que já está aberta (`--continue`, `--resume`) leva você até ela.
 - Sessões vazias e paradas há 10 minutos fecham sozinhas.
-- `alt+←` / `alt+→` trocam para a sessão de cima / de baixo da lista, de
+- `shift+←` / `shift+→` trocam para a sessão de cima / de baixo da lista, de
   qualquer lugar da tela. A lista fica na ordem em que as sessões abriram, para
   não pular quando uma começa ou termina de trabalhar.
 - Quando uma sessão que ninguém está vendo termina de trabalhar, aparece um
@@ -27,7 +27,7 @@ nem deixar outra cópia aberta.
   desses, usa a notificação do desktop (`notify-send` ou a do macOS).
 - `×` ao lado de cada sessão fecha ela (clique duas vezes). Não aparece na
   sessão em que você está nem na que segura uma janela aberta.
-- **Responder sem sair daqui**: `alt+↓` (ou clicar numa sessão com `?`) abre
+- **Responder sem sair daqui**: `shift+↓` (ou clicar numa sessão com `?`) abre
   uma janela por cima com o pedido como está na tela do Claude. `1`-`9`
   respondem com a opção dele, `↵` entra na sessão, `tab` vai para o próximo
   pedido, `esc` fecha. Respondido, a janela passa sozinha para o próximo.
@@ -35,9 +35,9 @@ nem deixar outra cópia aberta.
   (`$ npm run test`, `✎ order.ts`, `◇ agente › $ …`) e há quanto tempo ela
   trabalha. Trabalhando e sem nenhuma ação nova há 10 minutos, aparece
   `⚠ sem atividade`.
-- Sem nada pedindo, `alt+↓` vai para a sessão que terminou há mais tempo e
+- Sem nada pedindo, `shift+↓` vai para a sessão que terminou há mais tempo e
   você ainda não viu;
-  apertando de novo, para a seguinte. `alt+↑` volta para onde você estava.
+  apertando de novo, para a seguinte. `shift+↑` volta para onde você estava.
 - `cs @máquina` entra nas sessões de outra máquina pelo ssh (Tailscale, por
   exemplo), direto na última que você usou lá. As sessões continuam rodando lá
   quando você fecha.
@@ -135,16 +135,21 @@ cs @              # lista as máquinas online do Tailscale
 
 A outra máquina precisa ter o mod instalado. Sem nenhuma sessão lá, abre uma
 nova na pasta pessoal. Dentro do tmux, a máquina abre numa sessão `@nome` daqui
-e as teclas `alt+setas` passam para o tmux de lá.
+e as teclas `shift+setas` passam para o tmux de lá.
 
 | Na barra | |
 | --- | --- |
 | clique ou Enter | abre a sessão |
 | `n` ou `+ nova sessão` | nova sessão numa pasta |
 | `x` duas vezes | fecha uma sessão do tmux |
-| `alt+←` / `alt+→` | sessão de cima / de baixo (de qualquer pane) |
-| `alt+↓` | próxima sessão esperando você |
-| `alt+↑` | volta para a sessão anterior |
+| `shift+←` / `shift+→` | sessão de cima / de baixo (de qualquer pane) |
+| `shift+↓` | próxima sessão esperando você |
+| `shift+↑` | volta para a sessão anterior |
+
+Os atalhos usam `shift` porque chega igual de qualquer terminal (inclusive o
+iTerm do Mac, que por padrão não manda o Option como Alt) e nenhum sistema usa.
+`alt+setas` continua valendo onde o terminal manda o Alt. Fora das sessões `cc-*`
+as teclas chegam ao programa normalmente.
 | `j` / `k` | move a seleção |
 | `Esc` | volta o foco ao Claude |
 | `?` | mostra os atalhos |

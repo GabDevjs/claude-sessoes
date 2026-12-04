@@ -11,8 +11,8 @@ Uso:
   sidebar.py new DIR [args]  cria uma sessão com o layout e imprime o nome
   sidebar.py ensure          põe a barra nas sessões cc-* que ainda não têm
   sidebar.py go next|prev|wait SESSÃO CLIENTE
-                             alt+→ / alt+←: sessão de baixo / de cima da lista;
-                             alt+↓: a próxima que terminou e você ainda não viu
+                             shift+→ / shift+← (ou alt): sessão de baixo / de cima da lista;
+                             shift+↓ (ou alt+↓): a próxima que terminou e você ainda não viu
   sidebar.py last            nome da sessão cc-* usada por último (cs @máquina)
   sidebar.py new DIR CARD    (cs PROJ-1234) a sessão do card: entra na que existe,
                              abre no worktree dele ou roda o comando de início
@@ -31,6 +31,8 @@ import locale
 import os
 import re
 import subprocess
+import fcntl
+import hashlib
 import sys
 import threading
 import time
@@ -63,11 +65,17 @@ def look():
         tmux('set-option', '-g', k, v)
     # alt+← / alt+→ trocam de sessão na ordem da barra; fora das sessões cc-* a
     # tecla chega ao programa como sempre
-    for key, way in (('M-Left', 'prev'), ('M-Right', 'next'), ('M-Down', 'wait')):
-        cmd = "run-shell -b \"python3 -I '%s' go %s '#{session_name}' '#{client_name}'\"" % (SELF, way)
-        tmux('bind-key', '-n', key, 'if-shell', '-F', '#{m:cc-*,#{session_name}}', cmd, 'send-keys ' + key)
-    # alt+↑ volta para a sessão de onde você veio
-    tmux('bind-key', '-n', 'M-Up', 'if-shell', '-F', '#{m:cc-*,#{session_name}}', 'switch-client -l', 'send-keys M-Up')
+    # shift+setas é o atalho principal: chega igual do foot, do iTerm do Mac (sem
+    # configurar o Option) e de ssh, e nem o Hyprland nem o macOS usam. alt+setas
+    # continua valendo onde o terminal manda o Alt.
+    for mod in ('S', 'M'):
+        for key, way in (('Left', 'prev'), ('Right', 'next'), ('Down', 'wait')):
+            cmd = "run-shell -b \"python3 -I '%s' go %s '#{session_name}' '#{client_name}'\"" % (SELF, way)
+            k = '%s-%s' % (mod, key)
+            tmux('bind-key', '-n', k, 'if-shell', '-F', '#{m:cc-*,#{session_name}}', cmd, 'send-keys ' + k)
+        # ↑ volta para a sessão de onde você veio
+        k = mod + '-Up'
+        tmux('bind-key', '-n', k, 'if-shell', '-F', '#{m:cc-*,#{session_name}}', 'switch-client -l', 'send-keys ' + k)
 
 
 def mark_seen(name):
@@ -315,17 +323,48 @@ class CardInfo:
                 self.want.add(root)
             return hit[1] if hit else None
 
+    DIR = os.path.expanduser('~/.local/state/cs/cards')
+
+    def shared(self, root):
+        """(quando, PRs) que outra barra já leu, do arquivo comum."""
+        try:
+            with open(os.path.join(self.DIR, hashlib.sha1(root.encode()).hexdigest() + '.json')) as f:
+                d = json.load(f)
+            return d['at'], d['prs']
+        except Exception:
+            return None
+
     def work(self):
+        """Uma barra lê o gh por card e grava; as outras usam o arquivo. Com uma
+        barra por sessão, sem isso cada uma chamava o gh para todos os cards."""
+        os.makedirs(self.DIR, exist_ok=True)
         while True:
             with self.lock:
                 root = self.want.pop() if self.want else None
             if not root:
                 time.sleep(1)
                 continue
-            v = card_prs(root)
-            mark_reviews_seen(v, first_only=True)
+            hit = self.shared(root)
+            if not hit or time.time() - hit[0] > self.TTL:
+                path = os.path.join(self.DIR, hashlib.sha1(root.encode()).hexdigest() + '.json')
+                with open(path + '.lock', 'w') as lk:
+                    try:
+                        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        time.sleep(2)  # outra barra está lendo: usa o que ela gravar
+                        with self.lock:
+                            self.want.add(root)
+                        continue
+                    hit = self.shared(root)
+                    if not hit or time.time() - hit[0] > self.TTL:
+                        v = card_prs(root)
+                        mark_reviews_seen(v, first_only=True)
+                        hit = (time.time(), v)
+                        with open(path + '.tmp', 'w') as f:
+                            json.dump({'at': hit[0], 'prs': v}, f)
+                        os.replace(path + '.tmp', path)
             with self.lock:
-                self.data[root] = (time.time(), v)
+                self.data[root] = hit
 
 
 def pr_summary(prs):
@@ -860,11 +899,21 @@ def self_ctx(items, here):
 
 
 # ── ações ────────────────────────────────────────────────────────────────────
+def my_client(here):
+    """A tela (cliente do tmux) que está nesta sessão. Com mais de uma tela aberta
+    (o Mac e o PC, por exemplo), um switch-client sem -c troca a tela que o tmux
+    escolher, que nem sempre é a sua: fica a mais recente usada aqui."""
+    rows = tmux('list-clients', '-t', '=' + here, '-F', '#{client_activity}\t#{client_name}').stdout.splitlines()
+    rows = sorted((r.split('\t') for r in rows if '\t' in r), key=lambda r: int(r[0] or 0), reverse=True)
+    return rows[0][1] if rows else None
+
+
 def enter(name, here, client=None):
     # volta o foco do Claude desta sessão antes de sair, para cair nele na volta
     claude = tmux('show-options', '-t', '=' + here + ':', '-v', '@cs-claude').stdout.strip()
     if claude:
         tmux('select-pane', '-t', claude)
+    client = client or my_client(here)
     tmux('switch-client', *(['-c', client] if client else []), '-t', '=' + name, check=True)
 
 
@@ -897,7 +946,7 @@ def popup(client, name, here):
 
 
 def go(way, here, client):
-    """alt+→ / alt+←: a sessão de baixo / de cima na lista da barra, só as do tmux.
+    """shift+→ / shift+← (ou alt): a sessão de baixo / de cima na lista da barra, só as do tmux.
     alt+↓: a que terminou há mais tempo sem ninguém ver (fila de "esperando você")."""
     items = scan(recents=False)
     ctx = self_ctx(items, here)
@@ -918,7 +967,7 @@ def go(way, here, client):
         rest = len(queue) - 1
         title = fit(t.get('title') or t.get('prompt') or t['id'][:8], 50)
         head = '? %s · %s' % (title, t['asking']) if t['asking'] else '✓ ' + title
-        tmux('display-message', '-c', client, ' %s%s' % (head, '  · mais %d esperando (alt+↓)' % rest if rest else ''))
+        tmux('display-message', '-c', client, ' %s%s' % (head, '  · mais %d esperando (shift+↓)' % rest if rest else ''))
         return
     if here not in names or len(live) < 2:
         tmux('display-message', '-c', client, ' ✻ nenhuma outra sessão no tmux')
@@ -1045,9 +1094,9 @@ class Sidebar:
         title = fit(s.get('title') or s.get('prompt') or s['id'][:8], 46)
         for c in tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split():
             if ask:
-                tmux('display-message', '-c', c, '-d', '6000', ' ? %s está %s  · alt+↓ vai' % (title, s['asking']))
+                tmux('display-message', '-c', c, '-d', '6000', ' ? %s está %s  · shift+↓ vai' % (title, s['asking']))
             else:
-                tmux('display-message', '-c', c, '-d', '4000', ' ✓ %s terminou  · alt+↓ vai' % title)
+                tmux('display-message', '-c', c, '-d', '4000', ' ✓ %s terminou  · shift+↓ vai' % title)
 
     def say(self, m):
         self.msg, self.msg_at = m, time.time()
@@ -1204,7 +1253,7 @@ class Sidebar:
         self.put(1, 2, '+', C['claude'] | curses.A_BOLD)
         self.put(1, 4, 'nova sessão', curses.A_BOLD if self.picker else C['inactive'])
         if asks:
-            self.put(1, w - 14, 'alt+↓ responde', C['warning'])
+            self.put(1, w - 14, '⇧↓ responde', C['warning'])
         self.acts.append((1, 2, self.toggle_picker))
         self.put(2, 1, '─' * (w - 1), C['line'])
         y = 3
@@ -1273,7 +1322,7 @@ class Sidebar:
             if self.armed == 'move:' + s['id']:
                 rows.append(('trabalhando: enter de novo traz', C['warning']))
             if ask:
-                rows.append(('clique ou alt+↓ para responder', C['warning'] | curses.A_DIM))
+                rows.append(('clique ou shift+↓ para responder', C['warning'] | curses.A_DIM))
             lines = 2 + len(rows)
             top = y
             boxed = s['isSelf']
@@ -1383,7 +1432,7 @@ class Sidebar:
         if self.help:
             self.put(h - 3, 2, fit('↵ abrir  n nova  x/× fechar  j/k', inner), C['subtle'])
             self.put(h - 2, 2, fit('p PRs  f CI  c revisão  l limpa', inner), C['subtle'])
-            self.put(h - 1, 2, fit('alt ←→ trocar  ↓ responder  ↑ volta', inner), C['subtle'])
+            self.put(h - 1, 2, fit('shift ←→ trocar  ↓ responder  ↑ volta', inner), C['subtle'])
         else:
             self.put(h - 1, 2, '?', C['claude'])
             self.put(h - 1, 4, 'atalhos', C['subtle'])
@@ -1404,9 +1453,9 @@ class Sidebar:
         try:
             if s.get('asking') and s['tmux']:
                 # pedindo algo: responde por cima, sem trocar de sessão (↵ lá dentro entra)
-                client = tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split()
+                client = my_client(self.here)
                 if client:
-                    return popup(client[0], s['tmux'], self.here)
+                    return popup(client, s['tmux'], self.here)
             if s['status'] == 'closed':
                 self.say('→ retomando…')
                 self.draw()
@@ -1459,7 +1508,7 @@ class Sidebar:
         if not s['tmux']:
             return self.say('✗ só mando para sessões do tmux')
         if s.get('asking'):
-            return self.say('✗ ela está pedindo algo: responda antes (alt+↓)')
+            return self.say('✗ ela está pedindo algo: responda antes (shift+↓)')
         pane = claude_pane(s['tmux'])
         if not pane:
             return self.say('✗ não achei o Claude dessa sessão')
@@ -1517,9 +1566,9 @@ class Sidebar:
             s = self.items[self.cur] if 0 <= self.cur < len(self.items) else None
         if not s or not s.get('cardRoot'):
             return self.say('esta sessão não é de um card')
-        client = tmux('list-clients', '-t', '=' + self.here, '-F', '#{client_name}').stdout.split()
+        client = my_client(self.here)
         if client:
-            card_popup(client[0], s['card'], s['cardRoot'])
+            card_popup(client, s['card'], s['cardRoot'])
 
     def closable(self, s):
         return s['status'] != 'closed' and not s.get('isSelf') and bool(s['tmux'] or s['pid'])
@@ -1593,9 +1642,18 @@ class Sidebar:
         self.scr.keypad(True)
         colors()
         self.refresh_data()
+        seen_check = 0
         while True:
-            active = tmux('display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''), '#{pane_active}')
-            self.focused = active.stdout.strip() == '1'
+            # foco e "alguém olhando" uma vez por segundo, não a cada quadro: com uma
+            # barra por sessão, perguntar ao tmux a cada 140 ms pesa na máquina toda
+            if time.time() - seen_check > 1:
+                seen_check = time.time()
+                st = tmux('display-message', '-p', '-t', os.environ.get('TMUX_PANE', ''),
+                          '#{pane_active}\t#{session_attached}').stdout.strip().split('\t')
+                self.focused = st[0] == '1'
+                watched = len(st) > 1 and st[1] not in ('', '0')
+                # ninguém vendo: sem animação, acorda a cada 1,5 s
+                self.scr.timeout(140 if watched else 1500)
             if time.time() - self.last_scan > 2:
                 self.refresh_data()
             self.draw()
